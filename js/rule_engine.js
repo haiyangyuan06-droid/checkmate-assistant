@@ -111,16 +111,16 @@ export function parseImageConstraints(line) {
     if (minH) minHeight = parseInt(minH[1], 10);
   }
 
-  if (/横屏|横向(?:拍摄|照片|构图)?/.test(line)) orientation = "landscape";
-  else if (/竖屏|纵向(?:拍摄|照片)?/.test(line)) orientation = "portrait";
+  if (/(?:横屏|横版|横构图|横向(?:拍摄|照片|构图)?)/.test(line)) orientation = "landscape";
+  else if (/(?:竖屏|竖版|竖构图|纵向(?:拍摄|照片|构图)?)/.test(line)) orientation = "portrait";
 
   return { minWidth, minHeight, maxWidth, maxHeight, orientation };
 }
 
 /**
- * Parse allowed file extensions mentioned in a clause.
+ * Parse allowed file extensions mentioned in a clause, indicating whether they were explicit or inferred.
  */
-export function parseAllowedExtensions(line) {
+export function parseAllowedExtensionsWithMeta(line) {
   const low = line.toLowerCase();
   const exts = new Set();
 
@@ -151,13 +151,22 @@ export function parseAllowedExtensions(line) {
     if (/\btxt\b/.test(low)) exts.add("txt");
     if (/\b(?:md|markdown)\b/.test(low)) exts.add("md");
   }
-  if (exts.size === 0 && /(?:照片|图片|截图|证件照|合影|实拍)/.test(line)) {
+
+  let explicitExts = exts.size > 0;
+  if (!explicitExts && /(?:照片|图片|截图|证件照|合影|实拍)/.test(line)) {
     exts.add("jpg");
     exts.add("jpeg");
     exts.add("png");
   }
 
-  return Array.from(exts);
+  return { exts: Array.from(exts), explicitExts };
+}
+
+/**
+ * Parse allowed file extensions mentioned in a clause.
+ */
+export function parseAllowedExtensions(line) {
+  return parseAllowedExtensionsWithMeta(line).exts;
 }
 
 /**
@@ -360,7 +369,8 @@ export function extractRulesFromNotice(noticeText = "") {
       if (addedKeys.has(item.key) && addedKeys.has(dedupKey)) continue;
       // If same broad category already added on an earlier line, merge extra constraints into existing rule instead of duplicating
       const existing = rules.find((r) => r.catalogKey === item.key && r.autoCheckable);
-      const exts = parseAllowedExtensions(line);
+      const extMeta = parseAllowedExtensionsWithMeta(line);
+      const exts = extMeta.exts;
       const { minSizeBytes, maxSizeBytes } = parseSizeConstraints(line);
       const { minWidth, minHeight, maxWidth, maxHeight, orientation } = parseImageConstraints(line);
       const { minCount, maxCount } = parseCountConstraint(line);
@@ -368,7 +378,10 @@ export function extractRulesFromNotice(noticeText = "") {
       const folderMatch = line.match(/(?:放入|归类至|存放在|建立)[「“"'`]?([\u4e00-\u9fffA-Za-z0-9_\-]{2,16})[」”"'`]?\s*文件夹/);
 
       if (existing) {
-        if (exts.length > 0 && existing.allowedExts.length === 0) existing.allowedExts = exts;
+        if (exts.length > 0 && (existing.allowedExts.length === 0 || (existing.inferredExts && extMeta.explicitExts))) {
+          existing.allowedExts = exts;
+          existing.inferredExts = !extMeta.explicitExts;
+        }
         if (maxSizeBytes && !existing.maxSizeBytes) existing.maxSizeBytes = maxSizeBytes;
         if (minSizeBytes && !existing.minSizeBytes) existing.minSizeBytes = minSizeBytes;
         if (minWidth && !existing.minWidth) existing.minWidth = minWidth;
@@ -398,6 +411,7 @@ export function extractRulesFromNotice(noticeText = "") {
         minCount,
         maxCount,
         allowedExts: exts,
+        inferredExts: !extMeta.explicitExts,
         maxSizeBytes: maxSizeBytes || null,
         minSizeBytes,
         minWidth,
@@ -581,10 +595,12 @@ export function compareNotices(baseText = "", suppText = "") {
   }
 
   // 5. Compare deliverables (added rules & tightened constraints)
+  const hasSubmissionModeChange = changes.some((c) => c.id === "diff_submission_mode");
   const baseByKey = new Map(basePlan.rules.map((r) => [r.catalogKey, r]));
   for (const sr of suppPlan.rules) {
     const br = baseByKey.get(sr.catalogKey);
     if (!br) {
+      if (sr.catalogKey === "manual_paper_copy" && hasSubmissionModeChange) continue;
       changes.push({
         id: `diff_add_${sr.catalogKey}`,
         field: "新增材料 / 要求",
@@ -616,10 +632,10 @@ export function compareNotices(baseText = "", suppText = "") {
           advice: "请按更严格的数量要求准备或向负责人确认。",
         });
       }
-      // Extension change
+      // Extension change (skip when either side only inferred generic photo exts without naming formats)
       const bExt = br.allowedExts.slice().sort().join("/");
       const sExt = sr.allowedExts.slice().sort().join("/");
-      if (sExt && bExt && sExt !== bExt) {
+      if (!sr.inferredExts && !br.inferredExts && sExt && bExt && sExt !== bExt) {
         changes.push({
           id: `diff_ext_${sr.catalogKey}`,
           field: `${sr.name} · 格式`,
@@ -680,18 +696,26 @@ export function compareNotices(baseText = "", suppText = "") {
 /**
  * Generate RFC 5545 .ics calendar file content for extracted deadlines.
  */
+function sanitizeIcsInline(raw) {
+  return String(raw ?? "").replace(/[\r\n,;\\]+/g, " ").trim();
+}
+
 export function buildIcsCalendar(title, deadlines) {
-  const safeTitle = String(title || "材料提交提醒").replace(/[\r\n,;]/g, " ");
+  const safeTitle = sanitizeIcsInline(title || "材料提交提醒");
   const pad = (n) => String(n).padStart(2, "0");
   const now = new Date();
   const dtstamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
 
-  const events = (deadlines || []).map((dl, idx) => {
+  const events = (Array.isArray(deadlines) ? deadlines : []).map((dl, idx) => {
+    if (!dl || typeof dl.isoDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dl.isoDate)) return null;
+    const rawTime = typeof dl.timeStr === "string" && /^\d{2}:\d{2}$/.test(dl.timeStr) ? dl.timeStr : "17:00";
     const [y, m, d] = dl.isoDate.split("-").map(Number);
-    const [hh, mm] = (dl.timeStr || "17:00").split(":").map(Number);
+    const [hh, mm] = rawTime.split(":").map(Number);
+    if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59) return null;
     const start = `${y}${pad(m)}${pad(d)}T${pad(hh)}${pad(mm)}00`;
     const endH = Math.min(23, hh + 1);
     const end = `${y}${pad(m)}${pad(d)}T${pad(endH)}${pad(mm)}00`;
+    const safeLabel = sanitizeIcsInline(dl.label || "材料提交截止").slice(0, 40);
     const desc = String(dl.sourceQuote || "").replace(/[\r\n]+/g, " ").replace(/([,;\\])/g, "\\$1");
     return [
       "BEGIN:VEVENT",
@@ -699,7 +723,7 @@ export function buildIcsCalendar(title, deadlines) {
       `DTSTAMP:${dtstamp}`,
       `DTSTART:${start}`,
       `DTEND:${end}`,
-      `SUMMARY:【帮我看看】${safeTitle} - ${dl.label}`,
+      `SUMMARY:【帮我看看】${safeTitle} - ${safeLabel}`,
       `DESCRIPTION:通知原文：${desc}`,
       "BEGIN:VALARM",
       "TRIGGER:-P1D",
@@ -713,7 +737,7 @@ export function buildIcsCalendar(title, deadlines) {
       "END:VALARM",
       "END:VEVENT",
     ].join("\r\n");
-  });
+  }).filter(Boolean);
 
   return [
     "BEGIN:VCALENDAR",
@@ -744,13 +768,35 @@ function base64UrlToBytes(str) {
   return new Uint8Array(Buffer.from(padded, "base64"));
 }
 
+const FORBIDDEN_IDS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+]);
+
+function safeStr(v, maxLen, fallback = "") {
+  if (typeof v !== "string") return fallback;
+  return v.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "").trim().slice(0, maxLen);
+}
+
+function safeInt(v, min, max, fallback = null) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(v)));
+}
+
 /**
  * Privacy-Locked Compact Share Link Codec:
- * Encodes ONLY confirmed public checklist rules, title, deadlines, and per-rule source quotes.
- * Omits null/empty fields and rehydrates catalog keywords on decode so URLs stay compact for WeChat/QQ.
+ * Encodes ONLY confirmed public checklist rules, title, deadlines, and optional per-rule source quotes.
  * Structurally strips any user profile (name/studentId/college), uploaded files, or check results!
  */
-export function encodeSharePayload(plan) {
+export function encodeSharePayload(plan, opts = {}) {
+  const { includeQuotes = true } = (typeof opts === "object" && opts !== null ? opts : {});
   const manualReasonKeys = new Set(MANUAL_CHECK_TRIGGERS.map((m) => `manual_${m.key}`));
   const compactRules = (plan.rules || []).slice(0, 20).map((r) => {
     const obj = { nm: r.name };
@@ -777,7 +823,7 @@ export function encodeSharePayload(plan) {
       const inCatalog = DELIVERABLE_CATALOG.some((c) => c.key === r.catalogKey);
       if (!inCatalog && r.keywords?.length) obj.kw = r.keywords.slice(0, 6);
     }
-    if (r.sourceQuote) obj.sq = String(r.sourceQuote).split("\n")[0].slice(0, 55);
+    if (includeQuotes && r.sourceQuote) obj.sq = String(r.sourceQuote).split("\n")[0].slice(0, 55);
     return obj;
   });
 
@@ -802,53 +848,92 @@ export function encodeSharePayload(plan) {
 }
 
 export function decodeSharePayload(encoded) {
-  if (!encoded) return null;
+  if (typeof encoded !== "string" || !encoded.trim() || encoded.length > 32768) {
+    throw new Error("共享清单链接无效或过长");
+  }
   const bytes = base64UrlToBytes(encoded.trim());
   const raw = JSON.parse(new TextDecoder("utf-8").decode(bytes));
-  if (!raw || raw.v !== 1 || !Array.isArray(raw.r)) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.v !== 1 || !Array.isArray(raw.r)) {
     throw new Error("共享清单链接无效或版本不兼容");
   }
   const catMap = new Map(DELIVERABLE_CATALOG.map((c) => [c.key, c.keywords]));
   const manualMap = new Map(MANUAL_CHECK_TRIGGERS.map((m) => [`manual_${m.key}`, m.reason]));
+  const usedIds = new Set();
+
+  const deadlines = Array.isArray(raw.d)
+    ? raw.d.slice(0, 5).map((d) => {
+        if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+        const isoDate = safeStr(d.i, 10, "");
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+        const timeStrRaw = safeStr(d.tm, 5, "17:00");
+        const timeStr = /^\d{2}:\d{2}$/.test(timeStrRaw) ? timeStrRaw : "17:00";
+        return {
+          label: sanitizeIcsInline(safeStr(d.l, 24, "材料提交截止")) || "材料提交截止",
+          isoDate,
+          timeStr,
+          display: safeStr(d.dp, 40, `${isoDate} ${timeStr}`),
+          sourceQuote: safeStr(d.q, 80, ""),
+        };
+      }).filter(Boolean)
+    : [];
+
+  const rules = raw.r.slice(0, 30).map((r, idx) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) {
+      throw new Error("共享清单规则格式无效");
+    }
+    const auto = r.ac === undefined ? true : Boolean(r.ac);
+    const ck = safeStr(r.ck, 40, "");
+    const name = safeStr(r.nm, 40, `材料 ${idx + 1}`) || `材料 ${idx + 1}`;
+    const rawId = safeStr(r.id, 32, "");
+    let id = (rawId && /^[A-Za-z0-9_-]{1,32}$/.test(rawId) && !FORBIDDEN_IDS.has(rawId) && !usedIds.has(rawId))
+      ? rawId
+      : `sr_${idx + 1}`;
+    while (usedIds.has(id)) id = `sr_${idx + 1}_${usedIds.size}`;
+    usedIds.add(id);
+
+    const allowedExts = Array.isArray(r.ex)
+      ? r.ex
+          .filter((e) => typeof e === "string" && /^[a-z0-9]{1,10}$/i.test(e))
+          .map((e) => e.toLowerCase())
+          .slice(0, 8)
+      : [];
+
+    const extraKw = Array.isArray(r.kw)
+      ? r.kw.filter((k) => typeof k === "string").map((k) => safeStr(k, 24, "")).filter(Boolean).slice(0, 8)
+      : [];
+    const rehydratedKw = Array.from(new Set([name, ...extraKw, ...(catMap.get(ck) || [])]));
+    const orientation = (r.or === "landscape" || r.or === "portrait") ? r.or : null;
+
+    return {
+      id,
+      catalogKey: ck,
+      name,
+      required: r.rq === undefined ? true : r.rq !== 0 && Boolean(r.rq),
+      minCount: auto ? safeInt(r.mn, 0, 100, 1) : 0,
+      maxCount: auto ? safeInt(r.mx, 1, 100, null) : null,
+      allowedExts: auto ? allowedExts : [],
+      maxSizeBytes: auto ? safeInt(r.ms, 1, 2 * 1024 * 1024 * 1024, null) : null,
+      minSizeBytes: auto ? safeInt(r.mns, 1, 2 * 1024 * 1024 * 1024, null) : null,
+      minWidth: auto ? safeInt(r.mw, 1, 20000, null) : null,
+      minHeight: auto ? safeInt(r.mh, 1, 20000, null) : null,
+      maxWidth: auto ? safeInt(r.xw, 1, 20000, null) : null,
+      maxHeight: auto ? safeInt(r.xh, 1, 20000, null) : null,
+      orientation: auto ? orientation : null,
+      namingPattern: auto ? safeStr(r.np, 60, "") : "",
+      folder: auto ? safeStr(r.fd, 32, "") : "",
+      keywords: rehydratedKw,
+      autoCheckable: auto,
+      humanCheckReason: safeStr(r.hr, 120, "") || manualMap.get(ck) || (auto ? "" : "该项需由你本人人工目视核实。"),
+      sourceQuote: safeStr(r.sq, 120, ""),
+    };
+  });
+
   return {
-    title: raw.t || "共享材料自查清单",
-    globalNamingPattern: raw.m || "",
+    title: safeStr(raw.t, 48, "共享材料自查清单") || "共享材料自查清单",
+    globalNamingPattern: safeStr(raw.m, 60, ""),
     needZip: Boolean(raw.z),
-    noticeText: raw.n || "",
-    deadlines: (raw.d || []).map((d) => ({
-      label: d.l,
-      isoDate: d.i,
-      timeStr: d.tm,
-      display: d.dp,
-      sourceQuote: d.q || "",
-    })),
-    rules: raw.r.map((r, idx) => {
-      const auto = r.ac === undefined ? true : Boolean(r.ac);
-      const ck = r.ck || "";
-      const name = r.nm || `材料 ${idx + 1}`;
-      const rehydratedKw = Array.from(new Set([name, ...(r.kw || []), ...(catMap.get(ck) || [])]));
-      return {
-        id: r.id || `sr_${idx + 1}`,
-        catalogKey: ck,
-        name,
-        required: r.rq === undefined ? true : Boolean(r.rq),
-        minCount: auto ? (r.mn ?? 1) : 0,
-        maxCount: r.mx ?? null,
-        allowedExts: r.ex || [],
-        maxSizeBytes: r.ms ?? null,
-        minSizeBytes: r.mns ?? null,
-        minWidth: r.mw ?? null,
-        minHeight: r.mh ?? null,
-        maxWidth: r.xw ?? null,
-        maxHeight: r.xh ?? null,
-        orientation: r.or || null,
-        namingPattern: r.np || "",
-        folder: r.fd || "",
-        keywords: rehydratedKw,
-        autoCheckable: auto,
-        humanCheckReason: r.hr || manualMap.get(ck) || (auto ? "" : "该项需由你本人人工目视核实。"),
-        sourceQuote: r.sq || "",
-      };
-    }),
+    noticeText: "",
+    deadlines,
+    rules,
   };
 }

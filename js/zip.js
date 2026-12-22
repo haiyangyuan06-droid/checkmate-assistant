@@ -36,12 +36,29 @@ const textDecoder = new TextDecoder("utf-8", { fatal: false });
 /**
  * Sanitize an archive entry path to prevent path traversal or invalid OS characters.
  */
+const WINDOWS_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 export function sanitizeArchivePath(rawPath) {
   return String(rawPath || "unnamed")
     .replace(/\\/g, "/")
     .split("/")
-    .map((seg) => seg.trim().replace(/[<>:"|?*\x00-\x1f]/g, "_"))
-    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .map((seg) => {
+      let clean = seg.trim().replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
+      if (!clean || clean === "." || clean === "..") return "";
+      if (clean.length > 120) {
+        const dot = clean.lastIndexOf(".");
+        if (dot > 0 && clean.length - dot <= 16) {
+          const ext = clean.slice(dot);
+          clean = clean.slice(0, 120 - ext.length) + ext;
+        } else {
+          clean = clean.slice(0, 120);
+        }
+      }
+      const stem = clean.split(".")[0];
+      if (WINDOWS_RESERVED_RE.test(stem)) clean = `_${clean}`;
+      return clean;
+    })
+    .filter(Boolean)
     .join("/");
 }
 
@@ -168,20 +185,25 @@ export function buildZipBytes(entries) {
 /**
  * Inflate raw or zlib-wrapped DEFLATE bytes using native Web DecompressionStream (supported in modern browsers & Node 22).
  */
-export async function inflateBytes(compressed, format = "deflate-raw") {
+export async function inflateBytes(compressed, format = "deflate-raw", maxOutputBytes = 16 * 1024 * 1024) {
   if (typeof DecompressionStream !== "undefined") {
     const ds = new DecompressionStream(format);
     const writer = ds.writable.getWriter();
-    const writePromise = writer.write(compressed).then(() => writer.close());
+    const writePromise = writer.write(compressed).then(() => writer.close()).catch(() => {});
     const chunks = [];
+    let total = 0;
     const reader = ds.readable.getReader();
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      total += value.byteLength;
+      if (total > maxOutputBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("压缩包或数据流解压体积超出安全上限");
+      }
       chunks.push(value);
     }
     await writePromise;
-    const total = chunks.reduce((s, c) => s + c.length, 0);
     const merged = new Uint8Array(total);
     let pos = 0;
     for (const c of chunks) {
@@ -194,12 +216,22 @@ export async function inflateBytes(compressed, format = "deflate-raw") {
 }
 
 /**
- * Read entries from a standard ZIP archive (used for local .docx reading without any CDN).
+ * Read entries from a standard ZIP archive with decompression-bomb protection
+ * and optional selective path filtering (used for local .docx reading without any CDN).
  *
  * @param {Uint8Array} bytes
+ * @param {{ onlyPaths?: Set<string>|Array<string>|null, maxEntries?: number, maxEntryBytes?: number, maxTotalBytes?: number }} [opts]
  * @returns {Promise<Map<string, Uint8Array>>}
  */
-export async function readZipEntries(bytes) {
+export async function readZipEntries(bytes, opts = {}) {
+  const {
+    onlyPaths = null,
+    maxEntries = 256,
+    maxEntryBytes = 16 * 1024 * 1024,
+    maxTotalBytes = 32 * 1024 * 1024,
+  } = opts;
+  const allowSet = onlyPaths ? new Set(onlyPaths) : null;
+
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // Locate End of Central Directory signature (0x06054b50) scanning backward up to 64KB
   const minPos = Math.max(0, bytes.length - 65557);
@@ -217,37 +249,57 @@ export async function readZipEntries(bytes) {
   const entryCount = view.getUint16(eocdPos + 10, true);
   const cdOffset = view.getUint32(eocdPos + 16, true);
   const result = new Map();
+  let totalOut = 0;
 
   let ptr = cdOffset;
-  for (let idx = 0; idx < entryCount; idx++) {
+  const limit = Math.min(entryCount, maxEntries);
+  for (let idx = 0; idx < limit; idx++) {
     if (ptr + 46 > bytes.length || view.getUint32(ptr, true) !== 0x02014b50) break;
     const method = view.getUint16(ptr + 10, true);
     const compSize = view.getUint32(ptr + 20, true);
+    const uncompSize = view.getUint32(ptr + 24, true);
     const nameLen = view.getUint16(ptr + 28, true);
     const extraLen = view.getUint16(ptr + 30, true);
     const commentLen = view.getUint16(ptr + 32, true);
     const localOffset = view.getUint32(ptr + 42, true);
 
+    if (ptr + 46 + nameLen > bytes.length) break;
     const name = textDecoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
     ptr += 46 + nameLen + extraLen + commentLen;
 
     if (name.endsWith("/")) continue;
+    if (allowSet && !allowSet.has(name)) continue;
+
+    if (compSize > maxEntryBytes || (uncompSize !== 0xffffffff && uncompSize > maxEntryBytes)) {
+      throw new Error("压缩包内文件体积超出安全上限，已中止解压");
+    }
     if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) continue;
 
     const lNameLen = view.getUint16(localOffset + 26, true);
     const lExtraLen = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > bytes.length) continue;
     const rawSlice = bytes.subarray(dataStart, dataStart + compSize);
 
+    const remaining = maxTotalBytes - totalOut;
+    if (remaining <= 0) {
+      throw new Error("压缩包总解压体积超出安全上限，已中止解压");
+    }
+    const cap = Math.min(maxEntryBytes, remaining);
+
     if (method === 0) {
+      if (rawSlice.length > cap) {
+        throw new Error("压缩包内文件体积超出安全上限，已中止解压");
+      }
+      totalOut += rawSlice.length;
       result.set(name, rawSlice);
     } else if (method === 8) {
-      try {
-        const inflated = await inflateBytes(rawSlice, "deflate-raw");
-        result.set(name, inflated);
-      } catch {
-        // Ignore entries that fail to inflate if not needed
+      const inflated = await inflateBytes(rawSlice, "deflate-raw", cap);
+      totalOut += inflated.length;
+      if (totalOut > maxTotalBytes) {
+        throw new Error("压缩包总解压体积超出安全上限，已中止解压");
       }
+      result.set(name, inflated);
     }
   }
 

@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="description" content="帮我看看 — 免注册、100% 本机离线运行的材料检查与打包助手。放进通知和材料，自动查遗漏、验命名与图片像素、找补充通知变动、一键压图改名下 ZIP。" />
   <title>帮我看看 · 把要求和材料发给我，我帮你看看还差什么</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'none'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f766e'/%3E%3Cpath d='M18 33l10 10 18-22' fill='none' stroke='%23fff' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -20,7 +22,7 @@
         </div>
       </div>
       <div class="topbar-right">
-        <span id="offline-pill" class="privacy-pill" title="所有检查、改名、压图与打包均在你的设备本地完成，开飞行模式也能正常使用">
+        <span id="offline-pill" class="privacy-pill" title="首次打开加载完成后，所有检查、改名、压图与打包均在你的设备本地完成，开飞行模式断网也能正常使用">
           <span class="privacy-dot"></span>
           <span id="offline-text">本机离线可用</span>
         </span>
@@ -316,6 +318,10 @@
           <div style="font-size:13.5px; margin-bottom:8px;">
             当前将共享：<strong id="share-plan-name"></strong>（共 <span id="share-rule-count">0</span> 条公开规则）
           </div>
+          <label class="check-toggle" style="margin-bottom:8px;">
+            <input id="opt-share-quotes" type="checkbox" checked />
+            <span>附带每条规则的通知原文摘录（每条前 55 字；若原通知含内部联系人电话可取消勾选）</span>
+          </label>
           <div class="btn-row">
             <button id="btn-generate-share" class="btn btn-primary" type="button">🔗 生成专属共享检查链接</button>
             <button id="btn-preview-shared" class="btn btn-sm hidden" type="button">预览同学打开后的界面</button>

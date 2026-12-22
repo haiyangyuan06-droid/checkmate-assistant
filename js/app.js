@@ -32,14 +32,20 @@ const state = {
   plan: null, // { title, deadlines, globalNamingPattern, needZip, rules, warnings }
   files: [],  // inspected local file metadata objects
   profile: { name: "", studentId: "", college: "", role: "", school: "" },
-  manualChecks: {},
-  manualAssignments: {},
-  customTargetNames: {},
+  manualChecks: Object.create(null),
+  manualAssignments: Object.create(null),
+  customTargetNames: Object.create(null),
   editingRuleId: null,
   lastEvaluation: null,
   lastDiffResult: null,
   lastShareUrl: "",
 };
+
+function revokeFileUrls(f) {
+  if (!f) return;
+  if (f.previewUrl) { URL.revokeObjectURL(f.previewUrl); f.previewUrl = null; }
+  if (f.fixedPreviewUrl) { URL.revokeObjectURL(f.fixedPreviewUrl); f.fixedPreviewUrl = null; }
+}
 
 function showToast(msg) {
   const el = $("toast");
@@ -50,11 +56,12 @@ function showToast(msg) {
 }
 
 function escapeHtml(str) {
-  return String(str || "")
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function updateOnlineIndicator() {
@@ -151,8 +158,8 @@ function readNoticeAndBuildPlan(text, sourceAlertMsg = "") {
   }
 
   state.plan = extractRulesFromNotice(state.noticeText);
-  state.manualChecks = {};
-  state.customTargetNames = {};
+  state.manualChecks = Object.create(null);
+  state.customTargetNames = Object.create(null);
   syncProfileInputs();
   renderAll();
 }
@@ -245,23 +252,31 @@ function renderRuleSpecTags(rule) {
     return tags.join("");
   }
   tags.push(`<span class="spec-tag">${rule.required ? "必需" : "可选"}</span>`);
-  if (rule.minCount > 0) {
-    const cnt = rule.maxCount && rule.maxCount !== rule.minCount ? `${rule.minCount}–${rule.maxCount} 份/张` : (rule.maxCount === 1 ? "1 份" : `至少 ${rule.minCount} 份/张`);
+  const minCnt = Number(rule.minCount);
+  const maxCnt = rule.maxCount != null ? Number(rule.maxCount) : null;
+  if (Number.isFinite(minCnt) && minCnt > 0) {
+    const cnt = maxCnt != null && Number.isFinite(maxCnt) && maxCnt !== minCnt
+      ? `${escapeHtml(minCnt)}–${escapeHtml(maxCnt)} 份/张`
+      : (maxCnt === 1 ? "1 份" : `至少 ${escapeHtml(minCnt)} 份/张`);
     tags.push(`<span class="spec-tag">数量：${cnt}</span>`);
   }
-  if (rule.allowedExts.length > 0) {
-    tags.push(`<span class="spec-tag">格式：${rule.allowedExts.map((e) => e.toUpperCase()).join("/")}</span>`);
+  if (Array.isArray(rule.allowedExts) && rule.allowedExts.length > 0) {
+    tags.push(`<span class="spec-tag">格式：${rule.allowedExts.map((e) => escapeHtml(String(e).toUpperCase())).join("/")}</span>`);
   }
-  if (rule.maxSizeBytes) {
-    tags.push(`<span class="spec-tag">大小 ≤ ${formatBytes(rule.maxSizeBytes)}</span>`);
+  if (rule.maxSizeBytes != null && Number.isFinite(Number(rule.maxSizeBytes))) {
+    tags.push(`<span class="spec-tag">大小 ≤ ${escapeHtml(formatBytes(Number(rule.maxSizeBytes)))}</span>`);
   }
-  if (rule.minWidth || rule.minHeight) {
-    tags.push(`<span class="spec-tag">分辨率 ≥ ${rule.minWidth || 0}×${rule.minHeight || 0}</span>`);
+  const minW = rule.minWidth != null && Number.isFinite(Number(rule.minWidth)) ? Number(rule.minWidth) : 0;
+  const minH = rule.minHeight != null && Number.isFinite(Number(rule.minHeight)) ? Number(rule.minHeight) : 0;
+  if (minW || minH) {
+    tags.push(`<span class="spec-tag">分辨率 ≥ ${escapeHtml(minW)}×${escapeHtml(minH)}</span>`);
   }
-  if (rule.maxWidth || rule.maxHeight) {
-    tags.push(`<span class="spec-tag">分辨率 ≤ ${rule.maxWidth || "不限"}×${rule.maxHeight || "不限"}</span>`);
+  const maxW = rule.maxWidth != null && Number.isFinite(Number(rule.maxWidth)) ? Number(rule.maxWidth) : 0;
+  const maxH = rule.maxHeight != null && Number.isFinite(Number(rule.maxHeight)) ? Number(rule.maxHeight) : 0;
+  if (maxW || maxH) {
+    tags.push(`<span class="spec-tag">分辨率 ≤ ${escapeHtml(maxW || "不限")}×${escapeHtml(maxH || "不限")}</span>`);
   }
-  if (rule.orientation) {
+  if (rule.orientation === "landscape" || rule.orientation === "portrait") {
     tags.push(`<span class="spec-tag">${rule.orientation === "landscape" ? "横屏" : "竖屏"}</span>`);
   }
   if (rule.namingPattern) {
@@ -309,20 +324,23 @@ function renderAll() {
     warnBox.classList.add("hidden");
   }
 
-  $("rule-list").innerHTML = state.plan.rules.map((r) => `
+  $("rule-list").innerHTML = state.plan.rules.map((r) => {
+    const rid = escapeHtml(r.id);
+    return `
     <div class="rule-item">
       <div class="item-top">
         <div class="item-name">${escapeHtml(r.name)}</div>
         <div style="display:flex; gap:4px; flex-shrink:0;">
-          ${r.sourceQuote ? `<button class="btn btn-sm btn-ghost" type="button" data-action="quote" data-rule="${r.id}">看原文</button>` : ""}
-          ${!state.sharedMode ? `<button class="btn btn-sm btn-ghost" type="button" data-action="edit-rule" data-rule="${r.id}">修改</button>` : ""}
-          ${!state.sharedMode ? `<button class="btn btn-sm btn-ghost" type="button" data-action="del-rule" data-rule="${r.id}">删</button>` : ""}
+          ${r.sourceQuote ? `<button class="btn btn-sm btn-ghost" type="button" data-action="quote" data-rule="${rid}">看原文</button>` : ""}
+          ${!state.sharedMode ? `<button class="btn btn-sm btn-ghost" type="button" data-action="edit-rule" data-rule="${rid}">修改</button>` : ""}
+          ${!state.sharedMode ? `<button class="btn btn-sm btn-ghost" type="button" data-action="del-rule" data-rule="${rid}">删</button>` : ""}
         </div>
       </div>
       <div class="tag-row">${renderRuleSpecTags(r)}</div>
       ${!r.autoCheckable ? `<div class="quote-box" style="border-left-color:var(--warn);">${escapeHtml(r.humanCheckReason)}</div>` : ""}
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   // Uploaded files chips
   renderUploadedFiles();
@@ -362,6 +380,7 @@ function renderAll() {
   // Render check cards
   $("check-list").innerHTML = ev.results.map((item) => {
     const r = item.rule;
+    const rid = escapeHtml(r.id);
     const pillMap = {
       pass: `<span class="status-pill pill-pass">✓ 已通过</span>`,
       manual_confirmed: `<span class="status-pill pill-pass">✓ 已人工核实</span>`,
@@ -374,9 +393,9 @@ function renderAll() {
     const matchedHtml = item.matchedFiles.length > 0
       ? `<div class="tag-row">${item.matchedFiles.map((mf) => {
           const sz = formatBytes(mf.fixedSize ?? mf.size);
-          const dim = (mf.fixedWidth ?? mf.width) ? ` · ${mf.fixedWidth ?? mf.width}×${mf.fixedHeight ?? mf.height}` : "";
+          const dim = (mf.fixedWidth ?? mf.width) ? ` · ${escapeHtml(mf.fixedWidth ?? mf.width)}×${escapeHtml(mf.fixedHeight ?? mf.height)}` : "";
           const badge = mf.fixedFile ? "（已生成压缩副本）" : "";
-          return `<span class="spec-tag">📄 ${escapeHtml(mf.originalName)} (${sz}${dim})${badge}</span>`;
+          return `<span class="spec-tag">📄 ${escapeHtml(mf.originalName)} (${escapeHtml(sz)}${dim})${badge}</span>`;
         }).join("")}</div>`
       : "";
 
@@ -388,23 +407,24 @@ function renderAll() {
 
     const fixHtml = item.fixActions.length > 0
       ? `<div class="btn-row">${item.fixActions.map((fx, i) =>
-          `<button class="btn btn-primary btn-sm" type="button" data-action="fix-img" data-rule="${r.id}" data-file="${fx.fileId}" data-fix-idx="${i}">✨ ${escapeHtml(fx.label)}</button>`
+          `<button class="btn btn-primary btn-sm" type="button" data-action="fix-img" data-rule="${rid}" data-file="${escapeHtml(fx.fileId)}" data-fix-idx="${i}">✨ ${escapeHtml(fx.label)}</button>`
         ).join("")}</div>`
       : "";
 
+    const isChecked = Object.prototype.hasOwnProperty.call(state.manualChecks, r.id) && Boolean(state.manualChecks[r.id]);
     const manualBox = !r.autoCheckable
       ? `<label class="check-toggle" style="margin-top:8px;">
-           <input type="checkbox" data-action="toggle-manual" data-rule="${r.id}" ${state.manualChecks[r.id] ? "checked" : ""} />
+           <input type="checkbox" data-action="toggle-manual" data-rule="${rid}" ${isChecked ? "checked" : ""} />
            <span>我已亲自核对这项内容无误（程序无法自动替代判断）</span>
          </label>`
       : "";
 
     return `
-      <div class="check-item status-${item.status}">
+      <div class="check-item status-${escapeHtml(item.status)}">
         <div class="item-top">
           <div class="item-name">${escapeHtml(r.name)}</div>
           <div style="display:flex; align-items:center; gap:6px;">
-            ${r.sourceQuote ? `<button class="btn btn-sm btn-ghost" type="button" data-action="quote" data-rule="${r.id}">看原文</button>` : ""}
+            ${r.sourceQuote ? `<button class="btn btn-sm btn-ghost" type="button" data-action="quote" data-rule="${rid}">看原文</button>` : ""}
             ${pillMap[item.status] || ""}
           </div>
         </div>
@@ -431,9 +451,9 @@ function renderAll() {
             <div class="file-row-left">
               <div class="file-name">${escapeHtml(uf.originalName)}</div>
             </div>
-            <select data-action="assign-file" data-file="${uf.id}" style="width:auto; min-width:140px; padding:6px 8px; font-size:13px;">
+            <select data-action="assign-file" data-file="${escapeHtml(uf.id)}" style="width:auto; min-width:140px; padding:6px 8px; font-size:13px;">
               <option value="">归入「其他材料」</option>
-              ${autoRules.map((ar) => `<option value="${ar.id}">归入：${escapeHtml(ar.name)}</option>`).join("")}
+              ${autoRules.map((ar) => `<option value="${escapeHtml(ar.id)}">归入：${escapeHtml(ar.name)}</option>`).join("")}
             </select>
           </div>
         `).join("")}
@@ -449,13 +469,15 @@ function renderAll() {
   if (hasFiles) {
     const useFolders = $("opt-use-folders").checked;
     $("rename-preview-list").innerHTML = ev.renamePlan.map((p) => {
-      const val = state.customTargetNames[p.fileId] ?? p.targetName;
+      const val = Object.prototype.hasOwnProperty.call(state.customTargetNames, p.fileId)
+        ? state.customTargetNames[p.fileId]
+        : p.targetName;
       return `
         <div class="rename-row">
           <div class="rename-old">原文件：${escapeHtml(p.originalName)} ${p.isCompressedCopy ? "· <strong style='color:var(--ok)'>已使用压缩副本</strong>" : ""}</div>
           <div class="rename-new-wrap">
             ${useFolders && p.targetFolder ? `<span class="folder-tag">📁 ${escapeHtml(p.targetFolder)}/</span>` : ""}
-            <input type="text" value="${escapeHtml(val)}" data-action="edit-target-name" data-file="${p.fileId}" aria-label="目标文件名" />
+            <input type="text" value="${escapeHtml(val)}" data-action="edit-target-name" data-file="${escapeHtml(p.fileId)}" aria-label="目标文件名" />
           </div>
         </div>
       `;
@@ -472,8 +494,11 @@ function renderUploadedFiles() {
     return;
   }
   box.innerHTML = state.files.map((f) => {
-    const thumb = f.previewUrl ? `<img class="thumb" src="${f.fixedFile ? URL.createObjectURL(f.fixedFile) : f.previewUrl}" alt="" />` : `<div class="thumb" style="display:grid;place-items:center;font-weight:800;font-size:11px;background:#fff;color:var(--accent);">${escapeHtml((f.ext || "FILE").toUpperCase().slice(0, 4))}</div>`;
-    const dimText = (f.fixedWidth ?? f.width) ? ` · ${f.fixedWidth ?? f.width}×${f.fixedHeight ?? f.height}px` : "";
+    const activeThumbUrl = f.fixedPreviewUrl || f.previewUrl;
+    const thumb = activeThumbUrl
+      ? `<img class="thumb" src="${escapeHtml(activeThumbUrl)}" alt="" />`
+      : `<div class="thumb" style="display:grid;place-items:center;font-weight:800;font-size:11px;background:#fff;color:var(--accent);">${escapeHtml((f.ext || "FILE").toUpperCase().slice(0, 4))}</div>`;
+    const dimText = (f.fixedWidth ?? f.width) ? ` · ${escapeHtml(f.fixedWidth ?? f.width)}×${escapeHtml(f.fixedHeight ?? f.height)}px` : "";
     const copyNote = f.fixedNote ? `<div style="font-size:12px;color:var(--ok);font-weight:600;">✓ ${escapeHtml(f.fixedNote)}</div>` : "";
     return `
       <div class="file-row">
@@ -481,11 +506,11 @@ function renderUploadedFiles() {
           ${thumb}
           <div style="min-width:0;">
             <div class="file-name">${escapeHtml(f.originalName)}</div>
-            <div class="file-meta">${formatBytes(f.fixedSize ?? f.size)}${dimText}</div>
+            <div class="file-meta">${escapeHtml(formatBytes(f.fixedSize ?? f.size))}${dimText}</div>
             ${copyNote}
           </div>
         </div>
-        <button class="btn btn-sm btn-ghost" type="button" data-action="remove-file" data-file="${f.id}">移除</button>
+        <button class="btn btn-sm btn-ghost" type="button" data-action="remove-file" data-file="${escapeHtml(f.id)}">移除</button>
       </div>
     `;
   }).join("");
@@ -613,7 +638,8 @@ function renderShareTab() {
 
 function generateShareLink() {
   if (!state.plan) return;
-  const encoded = encodeSharePayload(state.plan, state.noticeText);
+  const includeQuotes = $("opt-share-quotes") ? $("opt-share-quotes").checked : true;
+  const encoded = encodeSharePayload(state.plan, { includeQuotes });
   const baseUrl = window.location.href.split("#")[0];
   const shareUrl = `${baseUrl}#check=${encoded}`;
   state.lastShareUrl = shareUrl;
@@ -629,10 +655,11 @@ function generateShareLink() {
 }
 
 function enterSharedMode(payload) {
+  state.files.forEach(revokeFileUrls);
   state.sharedMode = true;
   state.noticeText = payload.noticeText || "";
   state.plan = {
-    title: payload.title,
+    title: String(payload.title || "共享材料自查清单"),
     deadlines: payload.deadlines || [],
     globalNamingPattern: payload.globalNamingPattern || "",
     needZip: payload.needZip,
@@ -641,8 +668,9 @@ function enterSharedMode(payload) {
   };
   state.files = [];
   state.profile = { name: "", studentId: "", college: "", role: "", school: "" };
-  state.manualChecks = {};
-  state.customTargetNames = {};
+  state.manualChecks = Object.create(null);
+  state.manualAssignments = Object.create(null);
+  state.customTargetNames = Object.create(null);
 
   $("shared-banner").classList.remove("hidden");
   $("hero-section").classList.add("hidden");
@@ -670,8 +698,10 @@ function exitSharedMode() {
 async function loadPreset(presetId) {
   const p = PRESETS[presetId];
   if (!p) return;
+  state.files.forEach(revokeFileUrls);
   exitSharedMode();
   state.files = [];
+  state.manualAssignments = Object.create(null);
   state.profile = { ...p.defaultProfile };
   readNoticeAndBuildPlan(p.noticeText);
   const demoFiles = await createDemoFilesForPreset(presetId);
@@ -755,8 +785,9 @@ function bindEvents() {
   // Export .ics calendar
   $("btn-export-ics").addEventListener("click", () => {
     if (!state.plan?.deadlines?.length) return;
-    const ics = buildIcsCalendar(state.plan.title, state.plan.deadlines);
-    triggerDownload(new Blob([ics], { type: "text/calendar;charset=utf-8" }), `${state.plan.title.slice(0, 20)}_截止提醒.ics`);
+    const safeTitle = String(state.plan.title || "材料提交提醒");
+    const ics = buildIcsCalendar(safeTitle, state.plan.deadlines);
+    triggerDownload(new Blob([ics], { type: "text/calendar;charset=utf-8" }), `${safeTitle.slice(0, 20)}_截止提醒.ics`);
     showToast("已导出日历文件 (.ics)，点击即可加入手机日历");
   });
 
@@ -796,14 +827,14 @@ function bindEvents() {
     if (!state.lastEvaluation || state.files.length === 0) return;
     const filesById = new Map(state.files.map((f) => [f.id, f]));
     const zipBytes = await buildPackagedZip({
-      planTitle: state.plan?.title || "整理好的材料",
+      planTitle: String(state.plan?.title || "整理好的材料"),
       evaluation: state.lastEvaluation,
       filesById,
       customTargetNames: state.customTargetNames,
       useFolders: $("opt-use-folders").checked,
       includeReceipt: $("opt-include-receipt").checked,
     });
-    const safePrefix = [state.profile.studentId, state.profile.name, state.plan?.title?.slice(0, 14)]
+    const safePrefix = [state.profile.studentId, state.profile.name, String(state.plan?.title || "").slice(0, 14)]
       .filter((s) => s && s.trim())
       .join("-") || "整理好的材料";
     triggerDownload(new Blob([zipBytes], { type: "application/zip" }), `${safePrefix}.zip`);
@@ -827,6 +858,8 @@ function bindEvents() {
       renderAll();
       showToast("已移除该规则");
     } else if (action === "remove-file") {
+      const target = state.files.find((f) => f.id === btn.dataset.file);
+      revokeFileUrls(target);
       state.files = state.files.filter((f) => f.id !== btn.dataset.file);
       delete state.customTargetNames[btn.dataset.file];
       renderAll();
@@ -839,7 +872,9 @@ function bindEvents() {
       btn.textContent = "本地处理中…";
       try {
         const res = await compressOrResizeImageCopy(fileMeta, fix.opts);
+        if (fileMeta.fixedPreviewUrl) URL.revokeObjectURL(fileMeta.fixedPreviewUrl);
         fileMeta.fixedFile = res.file;
+        fileMeta.fixedPreviewUrl = res.previewUrl;
         fileMeta.fixedWidth = res.width;
         fileMeta.fixedHeight = res.height;
         fileMeta.fixedSize = res.size;
@@ -906,9 +941,14 @@ function bindEvents() {
   $("btn-generate-share").addEventListener("click", generateShareLink);
   $("btn-preview-shared").addEventListener("click", () => {
     if (!state.lastShareUrl) return;
-    const hash = state.lastShareUrl.split("#check=")[1];
-    const decoded = decodeSharePayload(hash);
-    if (decoded) enterSharedMode(decoded);
+    try {
+      const hash = state.lastShareUrl.split("#check=")[1];
+      const decoded = decodeSharePayload(hash);
+      if (decoded) enterSharedMode(decoded);
+    } catch {
+      exitSharedMode();
+      showToast("共享链接无效或已损坏，已返回默认主页");
+    }
   });
   $("btn-copy-url").addEventListener("click", async () => {
     await copyToClipboard(state.lastShareUrl);
@@ -922,14 +962,14 @@ function bindEvents() {
 
   // Clear all local state
   $("btn-clear-all").addEventListener("click", () => {
-    state.files.forEach((f) => { if (f.previewUrl) URL.revokeObjectURL(f.previewUrl); });
+    state.files.forEach(revokeFileUrls);
     state.noticeText = "";
     state.plan = null;
     state.files = [];
     state.profile = { name: "", studentId: "", college: "", role: "", school: "" };
-    state.manualChecks = {};
-    state.manualAssignments = {};
-    state.customTargetNames = {};
+    state.manualChecks = Object.create(null);
+    state.manualAssignments = Object.create(null);
+    state.customTargetNames = Object.create(null);
     $("notice-textarea").value = "";
     $("smart-feedback").classList.add("hidden");
     $("notice-read-alert").classList.add("hidden");
@@ -968,7 +1008,10 @@ function initFromHash() {
         return;
       }
     } catch {
+      state.plan = null;
+      exitSharedMode();
       showToast("共享链接解析失败，已进入默认主页");
+      return;
     }
   }
   renderAll();

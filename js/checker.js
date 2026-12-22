@@ -141,6 +141,16 @@ function checkFileNameCompliance(fileName, expectedBaseName, namingPattern, prof
  * @param {Object} manualChecks - map of { [ruleId]: boolean }
  * @param {Object} manualAssignments - optional map of { [fileId]: ruleId }
  */
+/**
+ * Safe own-property reader that prevents prototype-chain keys (e.g. constructor/__proto__/toString)
+ * from evaluating truthy on plain objects.
+ */
+function ownProp(obj, key) {
+  if (!obj || typeof key !== "string") return undefined;
+  if (obj instanceof Map) return obj.get(key);
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
 export function evaluateMaterials(rules, files, profile = {}, manualChecks = {}, manualAssignments = {}) {
   const autoRules = rules.filter((r) => r.autoCheckable);
   const assignedMap = new Map(rules.map((r) => [r.id, []]));
@@ -148,7 +158,7 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
 
   // 1. Assign each uploaded file to best-matching rule (respecting explicit user override if set)
   for (const f of files) {
-    const forcedRuleId = manualAssignments[f.id];
+    const forcedRuleId = ownProp(manualAssignments, f.id);
     if (forcedRuleId && assignedMap.has(forcedRuleId)) {
       assignedMap.get(forcedRuleId).push(f);
       continue;
@@ -189,7 +199,7 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
   for (const rule of rules) {
     // Non-auto-checkable manual rule: NEVER falsely pass!
     if (!rule.autoCheckable) {
-      const checkedByUser = Boolean(manualChecks[rule.id]);
+      const checkedByUser = Boolean(ownProp(manualChecks, rule.id));
       results.push({
         rule,
         status: checkedByUser ? "manual_confirmed" : "manual_pending",
@@ -241,12 +251,15 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
 
       // Extension check
       if (rule.allowedExts.length > 0 && !rule.allowedExts.includes(effExt)) {
-        const canConvertImg = isImg && rule.allowedExts.some((e) => ["jpg", "jpeg", "png"].includes(e));
+        const isHeic = f.isHeic || effExt === "heic" || effExt === "heif";
+        const canConvertImg = isImg && !isHeic && rule.allowedExts.some((e) => ["jpg", "jpeg", "png"].includes(e));
         issues.push({
           type: "format",
           severity: "error",
           fileId: f.id,
-          message: `「${f.originalName}」格式不符：要求 ${rule.allowedExts.map((e) => "." + e).join(" / ")}，当前为 .${effExt || "未知"}`,
+          message: isHeic
+            ? `「${f.originalName}」为苹果 HEIC/HEIF 照片格式，浏览器离线 Canvas 无法直接转码，请在相册中导出为 JPG 后再放入（要求 ${rule.allowedExts.map((e) => "." + e).join(" / ")}）`
+            : `「${f.originalName}」格式不符：要求 ${rule.allowedExts.map((e) => "." + e).join(" / ")}，当前为 .${effExt || "未知"}`,
         });
         if (canConvertImg) {
           fixActions.push({
@@ -479,7 +492,7 @@ export async function buildPackagedZip({
     const meta = filesById.get(item.fileId);
     if (!meta) continue;
     const activeBlob = meta.fixedFile || meta.file;
-    const rawName = (customTargetNames[item.fileId] || item.targetName || meta.originalName).trim();
+    const rawName = (ownProp(customTargetNames, item.fileId) || item.targetName || meta.originalName).trim();
     let fullPath = useFolders && item.targetFolder ? `${item.targetFolder}/${rawName}` : rawName;
 
     // Prevent duplicate archive paths if two files collide
