@@ -1,7 +1,8 @@
 # 帮我看看（Checkmate Assistant）
 
 > **把要求和你准备好的东西发给我，我帮你看看还差什么。**  
-> 在线直接用（免注册 · 断网可用）：https://haiyangyuan06-droid.github.io/checkmate-assistant/
+> 在线直接用（免注册 · 断网可用）：https://haiyangyuan06-droid.github.io/checkmate-assistant/  
+> 正式 PDF 产品说明书与体验手册（7 页图文版）：https://haiyangyuan06-droid.github.io/checkmate-assistant/docs/Checkmate_Assistant_Guide_v1.0.pdf
 
 面向普通人（大学生、求职者、上班族、活动负责人）的**纯本地离线材料检查与打包助手**。
 
