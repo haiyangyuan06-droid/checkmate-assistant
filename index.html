@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="帮我看看 — 免注册、100% 本机离线运行的材料检查与打包助手。放进通知和材料，自动查遗漏、验命名与图片像素、找补充通知变动、一键压图改名下 ZIP。" />
+  <title>帮我看看 · 把要求和材料发给我，我帮你看看还差什么</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f766e'/%3E%3Cpath d='M18 33l10 10 18-22' fill='none' stroke='%23fff' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">✓</div>
+        <div>
+          <div class="brand-name">帮我看看</div>
+          <div class="brand-sub">免注册 · 个人文件不上传</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="offline-pill" class="privacy-pill" title="所有检查、改名、压图与打包均在你的设备本地完成，开飞行模式也能正常使用">
+          <span class="privacy-dot"></span>
+          <span id="offline-text">本机离线可用</span>
+        </span>
+        <button id="btn-clear-all" class="btn btn-sm btn-ghost" type="button">清空数据</button>
+      </div>
+    </header>
+
+    <!-- Shared Link Mode Banner (shown only when opened via #check=...) -->
+    <section id="shared-banner" class="shared-banner hidden" aria-live="polite">
+      <div class="shared-banner-title">📋 负责人分享的材料自查清单</div>
+      <p class="shared-banner-desc">
+        本链接<strong>仅包含已确认的公开要求</strong>，不含任何人的隐私文件。你等下选择的材料只在自己手机/电脑本地检查与打包，<strong>绝不上传任何服务器</strong>。
+      </p>
+      <button id="btn-exit-shared" class="btn btn-sm" type="button">我也要自己新建清单</button>
+    </section>
+
+    <!-- Unified Hero (hidden in distraction-free Shared Link mode) -->
+    <section id="hero-section" class="hero-card">
+      <h1 class="hero-title">把东西发给我，我帮你看看</h1>
+      <p class="hero-desc">
+        发来通知和准备好的材料，30 秒找出遗漏、格式错误、超大图片和错命名，一键改名压缩打包 ZIP；所有文件只在你本机处理。
+      </p>
+
+      <div id="smart-dropzone" class="dropzone" role="button" tabindex="0" aria-label="点击选择通知或准备好的材料文件">
+        <div class="dropzone-main">点击选择通知或材料文件（也支持直接拖到这里）</div>
+        <div class="dropzone-sub">支持 Word (.docx) / TXT / 文字型 PDF 通知，以及你要检查的 PDF / Word / Excel / 照片等全部材料</div>
+        <input id="smart-file-input" type="file" multiple class="hidden" />
+      </div>
+
+      <div id="smart-feedback" class="alert hidden"></div>
+
+      <div class="preset-row">
+        <div class="preset-label">手边还没文件？点下面任意案例，15 秒体验完整检查 + 压图 + 下 ZIP：</div>
+        <div class="preset-chips">
+          <button class="preset-chip" type="button" data-preset="scholarship">🎓 奖学金材料自查（含常见错误样例）</button>
+          <button class="preset-chip" type="button" data-preset="practice">📸 社会实践评优（照片像素+命名）</button>
+          <button class="preset-chip" type="button" data-preset="job">💼 秋招求职材料包</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Clean 3-tab Switcher (hidden in Shared Link student mode) -->
+    <nav id="mode-tabs" class="mode-tabs" aria-label="功能切换">
+      <button class="mode-tab active" type="button" data-tab="check">查材料 &amp; 打包</button>
+      <button class="mode-tab" type="button" data-tab="diff">找变动</button>
+      <button class="mode-tab" type="button" data-tab="share">班长共享</button>
+    </nav>
+
+    <!-- ================= TAB 1: CHECK MATERIALS & PACKAGE ================= -->
+    <main id="panel-check">
+      <!-- Step 1: Notice Input & Deadlines -->
+      <section id="card-notice" class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span class="step-badge">1</span> 粘贴或导入通知要求</h2>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button id="btn-import-notice" class="btn btn-sm" type="button">导入通知文件</button>
+            <input id="notice-file-input" type="file" accept=".txt,.md,.docx,.doc,.pdf,image/*" class="hidden" />
+          </div>
+        </div>
+        <textarea id="notice-textarea" class="notice-input" placeholder="把微信群通知、学校邮件、招聘要求直接粘贴到这里（截图可先在微信/相册长按点「提取文字」再粘贴）..."></textarea>
+        <div id="notice-read-alert" class="alert hidden"></div>
+
+        <div class="btn-row">
+          <button id="btn-extract-rules" class="btn btn-primary" type="button">帮我读通知，生成检查清单</button>
+          <button id="btn-toggle-highlight" class="btn btn-sm hidden" type="button">收起原文定位</button>
+        </div>
+
+        <!-- Source Quote Highlight Viewer -->
+        <div id="notice-highlight-view" class="notice-highlight-view hidden"></div>
+
+        <!-- Deadlines + Calendar Export -->
+        <div id="deadline-strip" class="deadline-box hidden">
+          <div id="deadline-list"></div>
+          <button id="btn-export-ics" class="btn btn-sm" type="button">📅 导出到手机日历 (.ics)</button>
+        </div>
+      </section>
+
+      <!-- Step 2: Confirm / Edit Rules -->
+      <section id="card-rules" class="card hidden">
+        <div class="card-header">
+          <h2 class="card-title"><span class="step-badge">2</span> <span id="plan-title-display">核对检查清单</span></h2>
+          <button id="btn-add-rule" class="btn btn-sm" type="button">+ 添加一条规则</button>
+        </div>
+        <div id="rules-warning" class="alert warn hidden"></div>
+
+        <!-- Add/Edit Rule Form -->
+        <div id="rule-editor" class="editor-panel hidden">
+          <div style="font-weight:700; font-size:13.5px; margin-bottom:8px;" id="editor-heading">编辑检查规则</div>
+          <div class="editor-grid">
+            <div>
+              <label class="field-label" for="ed-name">材料名称</label>
+              <input id="ed-name" type="text" placeholder="如：成绩单" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-exts">允许格式（逗号隔开）</label>
+              <input id="ed-exts" type="text" placeholder="pdf, docx 或 jpg, png" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-min-count">最少份数/张数</label>
+              <input id="ed-min-count" type="number" min="0" max="50" value="1" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-max-mb">大小上限 (KB，留空不限)</label>
+              <input id="ed-max-mb" type="number" min="0" placeholder="如 500 或 2048" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-min-w">图片最小宽 (px)</label>
+              <input id="ed-min-w" type="number" min="0" placeholder="如 1200" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-min-h">图片最小高 (px)</label>
+              <input id="ed-min-h" type="number" min="0" placeholder="如 800" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-naming">命名模板</label>
+              <input id="ed-naming" type="text" placeholder="学号-姓名-材料名称" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-folder">打包文件夹（可选）</label>
+              <input id="ed-folder" type="text" placeholder="如：01_核心表格" />
+            </div>
+          </div>
+          <label class="check-toggle" style="margin-top:6px;">
+            <input id="ed-manual" type="checkbox" />
+            <span>属于无法由程序自动验证的事项（如手写签字、盖章、内容核对，标记为「需人工核实」）</span>
+          </label>
+          <div class="btn-row">
+            <button id="btn-save-rule" class="btn btn-primary btn-sm" type="button">保存这条规则</button>
+            <button id="btn-cancel-rule" class="btn btn-sm" type="button">取消</button>
+          </div>
+        </div>
+
+        <div id="rule-list" class="rule-list"></div>
+      </section>
+
+      <!-- Step 3: Upload Materials & Live Deterministic Verification -->
+      <section id="card-materials" class="card hidden">
+        <div class="card-header">
+          <h2 class="card-title"><span class="step-badge accent">3</span> 放入你的材料，逐项验收</h2>
+          <button id="btn-pick-materials" class="btn btn-primary btn-sm" type="button">+ 选择材料 / 照片</button>
+          <input id="materials-file-input" type="file" multiple class="hidden" />
+        </div>
+
+        <!-- Profile Fields for Naming Rules -->
+        <div id="profile-bar" class="profile-grid">
+          <div>
+            <label class="field-label" for="prof-name">你的姓名（用于校验与改名）</label>
+            <input id="prof-name" type="text" placeholder="如：林晓雨" />
+          </div>
+          <div>
+            <label class="field-label" for="prof-id">学号 / 编号</label>
+            <input id="prof-id" type="text" placeholder="如：20230108" />
+          </div>
+          <div>
+            <label class="field-label" for="prof-college">学院 / 部门</label>
+            <input id="prof-college" type="text" placeholder="如：计算机学院" />
+          </div>
+          <div id="prof-extra-role" class="hidden">
+            <label class="field-label" for="prof-role">投递岗位</label>
+            <input id="prof-role" type="text" placeholder="如：AI应用研发" />
+          </div>
+          <div id="prof-extra-school" class="hidden">
+            <label class="field-label" for="prof-school">学校</label>
+            <input id="prof-school" type="text" placeholder="如：复旦大学" />
+          </div>
+        </div>
+
+        <!-- Uploaded Files List -->
+        <div id="uploaded-files-box" class="file-chip-list"></div>
+
+        <!-- Summary Stats -->
+        <div id="check-summary-area" class="hidden" style="margin-top:14px;">
+          <div class="summary-grid">
+            <div class="stat-box stat-ok">
+              <div id="stat-pass" class="stat-num">0</div>
+              <div class="stat-label">已通过</div>
+            </div>
+            <div class="stat-box stat-err">
+              <div id="stat-fail" class="stat-num">0</div>
+              <div class="stat-label">未通过 / 缺失</div>
+            </div>
+            <div class="stat-box stat-warn">
+              <div id="stat-warn" class="stat-num">0</div>
+              <div class="stat-label">需改名 / 调整</div>
+            </div>
+            <div class="stat-box stat-warn">
+              <div id="stat-manual" class="stat-num">0</div>
+              <div class="stat-label">待人工核实</div>
+            </div>
+          </div>
+
+          <div id="overall-verdict-banner" class="alert"></div>
+          <div id="check-list" class="check-list" style="margin-top:10px;"></div>
+          <div id="unmatched-area" class="hidden" style="margin-top:12px;"></div>
+        </div>
+      </section>
+
+      <!-- Step 4: One-Click Batch Rename & Local ZIP Download -->
+      <section id="card-package" class="card hidden">
+        <div class="card-header">
+          <h2 class="card-title"><span class="step-badge accent">4</span> 一键批量改名 &amp; 打包下载 ZIP</h2>
+        </div>
+        <p style="margin:0 0 10px; font-size:13.5px; color:var(--ink-secondary);">
+          所有改名与图片压缩均生成<strong>全新副本</strong>打包进 ZIP，你设备上的原文件不会被修改或删除。下方新文件名支持直接点击微调：
+        </p>
+
+        <div id="rename-preview-list" class="rename-list"></div>
+
+        <div style="margin-top:10px;">
+          <label class="check-toggle">
+            <input id="opt-use-folders" type="checkbox" checked />
+            <span>按材料类别自动建立文件夹整理</span>
+          </label>
+          <label class="check-toggle">
+            <input id="opt-include-receipt" type="checkbox" checked />
+            <span>在压缩包内附带一份《00_自查清单回执.txt》</span>
+          </label>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-download-zip" class="btn btn-primary" type="button" style="flex:1;">📦 一键打包下载整理好的 ZIP</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- ================= TAB 2: COMPARE TWO NOTICES (找变动) ================= -->
+    <section id="panel-diff" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">看看两份通知哪里变了、有没有打架</h2>
+          <button id="btn-load-diff-demo" class="btn btn-sm" type="button">载入「学校通知 vs 学院补充」样例</button>
+        </div>
+        <p style="margin:0 0 12px; font-size:13.5px; color:var(--ink-secondary);">
+          放进原通知和补充通知（支持导入 .docx / .txt 或直接粘贴），自动揪出截止时间变动、新增纸质版、新版模板和新增材料，每条都能对照两份原文。
+        </p>
+
+        <div style="margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+            <label class="field-label" for="diff-base-input" style="margin:0;">① 原通知（如学校总通知 / 旧版本）</label>
+            <button id="btn-import-diff-base" class="btn btn-sm btn-ghost" type="button">导入文件</button>
+            <input id="diff-base-file" type="file" accept=".txt,.md,.docx,.pdf" class="hidden" />
+          </div>
+          <textarea id="diff-base-input" class="notice-input" placeholder="粘贴第一份通知内容..."></textarea>
+        </div>
+
+        <div style="margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+            <label class="field-label" for="diff-supp-input" style="margin:0;">② 补充通知 / 新版本（如学院通知 / 辅导员群消息）</label>
+            <button id="btn-import-diff-supp" class="btn btn-sm btn-ghost" type="button">导入文件</button>
+            <input id="diff-supp-file" type="file" accept=".txt,.md,.docx,.pdf" class="hidden" />
+          </div>
+          <textarea id="diff-supp-input" class="notice-input" placeholder="粘贴补充通知或新版本内容..."></textarea>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-run-diff" class="btn btn-primary" type="button">🔍 立即对比两份通知</button>
+          <button id="btn-apply-supp-to-check" class="btn btn-sm hidden" type="button">用合并后的要求去查材料 →</button>
+        </div>
+
+        <div id="diff-result-area" class="hidden" style="margin-top:14px;">
+          <div id="diff-summary" class="alert warn"></div>
+          <div id="diff-list" class="diff-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 3: CLASS MONITOR SHARE LINK (班长共享) ================= -->
+    <section id="panel-share" class="hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">一人建单，全班免登录自查</h2>
+        </div>
+        <p style="margin:0 0 10px; font-size:13.5px; color:var(--ink-secondary);">
+          班长、辅导员、社团负责人或 HR 整理并确认一次材料要求后，生成一个专属链接发进群。大家点开就能在自己手机本地验收材料和打包，不用反复问，也不用把个人文件发给你。
+        </p>
+
+        <div class="privacy-fence">
+          <div class="fence-box fence-ok">
+            <strong>✅ 链接里只包含公开要求</strong><br />
+            活动标题、截止时间、已确认的材料规则与命名模板
+          </div>
+          <div class="fence-box fence-lock">
+            <strong>🔒 绝不包含任何个人隐私</strong><br />
+            你的姓名/学号、上传的个人文件、检查结果均不会进入链接
+          </div>
+        </div>
+
+        <div id="share-empty-tip" class="alert warn">
+          请先在「查材料 &amp; 打包」中导入一份通知（或点首页样例）并确认检查清单，再来这里生成班级共享链接。
+        </div>
+
+        <div id="share-ready-box" class="hidden">
+          <div style="font-size:13.5px; margin-bottom:8px;">
+            当前将共享：<strong id="share-plan-name"></strong>（共 <span id="share-rule-count">0</span> 条公开规则）
+          </div>
+          <div class="btn-row">
+            <button id="btn-generate-share" class="btn btn-primary" type="button">🔗 生成专属共享检查链接</button>
+            <button id="btn-preview-shared" class="btn btn-sm hidden" type="button">预览同学打开后的界面</button>
+          </div>
+
+          <div id="share-output" class="hidden">
+            <div class="share-box">
+              <div style="font-weight:700; margin-bottom:4px;">专属自查链接（免注册、无服务器）：</div>
+              <div id="share-url-text"></div>
+              <div class="btn-row">
+                <button id="btn-copy-url" class="btn btn-primary btn-sm" type="button">复制链接</button>
+              </div>
+            </div>
+
+            <div class="share-box">
+              <div style="font-weight:700; margin-bottom:4px;">可直接发微信群的通知话术：</div>
+              <pre id="share-wechat-msg" style="margin:0; white-space:pre-wrap; font-family:inherit;"></pre>
+              <div class="btn-row">
+                <button id="btn-copy-msg" class="btn btn-sm" type="button">一键复制群通知话术</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer-note">
+      <strong>帮我看看 (Checkmate Assistant)</strong> · 开源免费 · 全程本机浏览器离线处理<br />
+      程序只对可确定的数量、格式、大小、像素和命名给出通过结论；签字、盖章与内容质量一律提醒人工核实，绝不虚假通过。
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,854 @@
+/**
+ * Deterministic, source-traceable Notice Rule Extractor, Notice Conflict Comparator,
+ * RFC 5545 .ics Calendar Exporter, and Privacy-Locked Public Share Link Codec.
+ *
+ * Zero external dependencies — runs 100% offline in browser & Node.js.
+ */
+
+const CN_NUM_MAP = {
+  "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+  "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+};
+
+function parseChineseOrArabicInt(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  if (CN_NUM_MAP[s] != null) return CN_NUM_MAP[s];
+  if (s.startsWith("十") && s.length === 2 && CN_NUM_MAP[s[1]]) return 10 + CN_NUM_MAP[s[1]];
+  return null;
+}
+
+/**
+ * Split messy notice text into clean logical lines/clauses preserving exact source quotes.
+ */
+export function splitNoticeLines(text = "") {
+  return String(text)
+    .replace(/\r\n/g, "\n")
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Parse size expressions like "不超过 2MB", "小于500KB", "2M以内", "不少于 100KB".
+ */
+export function parseSizeConstraints(line) {
+  let maxSizeBytes = null;
+  let minSizeBytes = null;
+
+  const toBytes = (numStr, unitStr) => {
+    const val = parseFloat(numStr);
+    if (!Number.isFinite(val)) return null;
+    const u = unitStr.toUpperCase();
+    if (u.startsWith("G")) return Math.round(val * 1024 * 1024 * 1024);
+    if (u.startsWith("M")) return Math.round(val * 1024 * 1024);
+    return Math.round(val * 1024);
+  };
+
+  // Range: 200KB-2MB / 500KB~5MB
+  const rangeMatch = line.match(/(\d+(?:\.\d+)?)\s*(KB|K|MB|M)\s*[-~～至到]\s*(\d+(?:\.\d+)?)\s*(KB|K|MB|M)/i);
+  if (rangeMatch) {
+    minSizeBytes = toBytes(rangeMatch[1], rangeMatch[2]);
+    maxSizeBytes = toBytes(rangeMatch[3], rangeMatch[4]);
+    return { minSizeBytes, maxSizeBytes };
+  }
+
+  const maxPatterns = [
+    /(?:不超过|不超|小于|低于|≤|<=|以内|最大|上限(?:为)?|控制在)\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|M|K)\b/i,
+    /(\d+(?:\.\d+)?)\s*(GB|MB|KB|M|K)\s*(?:以内|以下)/i,
+  ];
+  for (const re of maxPatterns) {
+    const m = line.match(re);
+    if (m) {
+      maxSizeBytes = toBytes(m[1], m[2]);
+      break;
+    }
+  }
+
+  const minPatterns = [
+    /(?:不低于|不少于|大于|高于|≥|>=|至少)\s*(\d+(?:\.\d+)?)\s*(GB|MB|KB|M|K)\b/i,
+    /(\d+(?:\.\d+)?)\s*(GB|MB|KB|M|K)\s*(?:以上)/i,
+  ];
+  for (const re of minPatterns) {
+    const m = line.match(re);
+    if (m) {
+      minSizeBytes = toBytes(m[1], m[2]);
+      break;
+    }
+  }
+
+  return { minSizeBytes, maxSizeBytes };
+}
+
+/**
+ * Parse pixel dimension / orientation requirements like "不低于 1920×1080", "宽度≥1200px", "横屏拍摄".
+ */
+export function parseImageConstraints(line) {
+  let minWidth = null;
+  let minHeight = null;
+  let maxWidth = null;
+  let maxHeight = null;
+  let orientation = null; // "landscape" | "portrait" | null
+
+  const dimPair = line.match(/(不超过|小于|≤|<=|不低于|不少于|至少|≥|>=|建议|要求|分辨率(?:为)?|尺寸(?:为)?)?\s*(\d{3,4})\s*[×xX*＊]\s*(\d{3,4})(?:\s*(?:px|像素))?\s*(以上|以下|以内)?/i);
+  if (dimPair) {
+    const prefix = (dimPair[1] || "").trim();
+    const w = parseInt(dimPair[2], 10);
+    const h = parseInt(dimPair[3], 10);
+    const suffix = (dimPair[4] || "").trim();
+    if (/不超过|小于|≤|<=/.test(prefix) || /以下|以内/.test(suffix)) {
+      maxWidth = w;
+      maxHeight = h;
+    } else {
+      minWidth = w;
+      minHeight = h;
+    }
+  } else {
+    const minW = line.match(/(?:宽|宽度|长边)\s*(?:不低于|不少于|≥|>=|至少|大于)?\s*(\d{3,4})\s*(?:px|像素)/i);
+    if (minW) minWidth = parseInt(minW[1], 10);
+    const minH = line.match(/(?:高|高度|短边)\s*(?:不低于|不少于|≥|>=|至少|大于)?\s*(\d{3,4})\s*(?:px|像素)/i);
+    if (minH) minHeight = parseInt(minH[1], 10);
+  }
+
+  if (/横屏|横向(?:拍摄|照片|构图)?/.test(line)) orientation = "landscape";
+  else if (/竖屏|纵向(?:拍摄|照片)?/.test(line)) orientation = "portrait";
+
+  return { minWidth, minHeight, maxWidth, maxHeight, orientation };
+}
+
+/**
+ * Parse allowed file extensions mentioned in a clause.
+ */
+export function parseAllowedExtensions(line) {
+  const low = line.toLowerCase();
+  const exts = new Set();
+
+  if (/\bpdf\b/.test(low)) exts.add("pdf");
+  if (/\bdocx\b/.test(low)) exts.add("docx");
+  if (/\bdoc\b/.test(low) && !/\bdocx\b/.test(low)) exts.add("doc");
+  if (/\bword\b/.test(low) && !exts.has("docx") && !exts.has("doc")) {
+    exts.add("docx");
+    exts.add("doc");
+  }
+  if (/\bxlsx\b/.test(low)) exts.add("xlsx");
+  if (/\bxls\b/.test(low) && !/\bxlsx\b/.test(low)) exts.add("xls");
+  if (/\bexcel\b/.test(low) && !exts.has("xlsx")) {
+    exts.add("xlsx");
+    exts.add("xls");
+  }
+  if (/\bpptx?\b/.test(low)) {
+    exts.add("pptx");
+    if (/\bppt\b/.test(low)) exts.add("ppt");
+  }
+  if (/\b(?:jpg|jpeg)\b/.test(low)) {
+    exts.add("jpg");
+    exts.add("jpeg");
+  }
+  if (/\bpng\b/.test(low)) exts.add("png");
+  if (/\bwebp\b/.test(low)) exts.add("webp");
+  if (/\b(?:txt|markdown|md)\b/.test(low)) {
+    if (/\btxt\b/.test(low)) exts.add("txt");
+    if (/\b(?:md|markdown)\b/.test(low)) exts.add("md");
+  }
+  if (exts.size === 0 && /(?:照片|图片|截图|证件照|合影|实拍)/.test(line)) {
+    exts.add("jpg");
+    exts.add("jpeg");
+    exts.add("png");
+  }
+
+  return Array.from(exts);
+}
+
+/**
+ * Parse quantity requirement like "3-5张", "至少3张", "不少于2份", "1份".
+ */
+export function parseCountConstraint(line) {
+  // Range: 3-5张 / 3至5张 / 2~4份
+  const range = line.match(/([1-9]\d?|[一二两三四五六七八九十])\s*[-~～至到]\s*([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|个|页|幅)/);
+  if (range) {
+    const a = parseChineseOrArabicInt(range[1]);
+    const b = parseChineseOrArabicInt(range[2]);
+    if (a != null && b != null) return { minCount: Math.min(a, b), maxCount: Math.max(a, b) };
+  }
+
+  const atLeast = line.match(/(?:至少|不少于|不低于|≥|>=)\s*([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|个|幅)/);
+  if (atLeast) {
+    const n = parseChineseOrArabicInt(atLeast[1]);
+    if (n != null) return { minCount: n, maxCount: null };
+  }
+
+  const atMost = line.match(/(?:不超过|最多|至多|≤|<=)\s*([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|个|幅)/);
+  if (atMost) {
+    const n = parseChineseOrArabicInt(atMost[1]);
+    if (n != null) return { minCount: 1, maxCount: n };
+  }
+
+  const exact = line.match(/([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|幅)/);
+  if (exact) {
+    const n = parseChineseOrArabicInt(exact[1]);
+    if (n != null && n <= 20) return { minCount: n, maxCount: n === 1 ? 1 : null };
+  }
+
+  return { minCount: 1, maxCount: null };
+}
+
+/**
+ * Extract explicit naming pattern like "学号-姓名-奖学金申请表" or "岗位-姓名-学校-简历.pdf".
+ */
+export function extractNamingPattern(line) {
+  const quoteMatch = line.match(/(?:命名(?:格式|规范|规则|为)?|文件名为?|统一命名为)[：:\s]*[「“"'`《]?([^{}「」“”"'`\n。；;，,]{4,48})[」”"'`》]?/);
+  if (quoteMatch) {
+    const pat = quoteMatch[1].trim().replace(/[。；;，,]+$/, "");
+    if (/(?:学号|姓名|学院|班级|专业|岗位|学校|材料|序号|编号)/.test(pat) && /[-_—]/.test(pat)) {
+      return pat.replace(/—/g, "-");
+    }
+  }
+  const direct = line.match(/[「“"'`]((?:学号|姓名|学院|班级|岗位|学校|团队)[-_](?:[^「」“”"'`\n。；;]{2,36}))[」”"'`]/);
+  if (direct) return direct[1].trim();
+  return "";
+}
+
+/**
+ * Extract deadlines from notice lines into structured objects suitable for diffing & .ics export.
+ */
+export function extractDeadlines(lines, defaultYear = new Date().getFullYear()) {
+  const deadlines = [];
+  const seen = new Set();
+
+  for (const line of lines) {
+    const isDeadlineContext = /(?:截止|截至|之前|前将|前完成|前提交|前发送|前报送|前上传|前交|前填|最晚|答辩|面试|讲座|考试|时间[：:]|[日号]\s*(?:\d{1,2}[:：]\d{2}|[上下中晚]午?\s*\d{1,2}点)?\s*前)/.test(line);
+    if (!isDeadlineContext) continue;
+
+    // Match YYYY年MM月DD日 or YYYY-MM-DD or MM月DD日 with optional HH:mm / 下午5点
+    const fullDateRe = /(?:(20\d{2})\s*[年\-/.]\s*)?(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*[日号]?(?:\s*(?:（[^）]*）|\([^)]*\))?)?(?:\s*(上午|下午|晚上|中午)?\s*(\d{1,2})(?:[:：](\d{2})|\s*点(?:\s*(\d{1,2})\s*分)?)?)?/g;
+    let m;
+    while ((m = fullDateRe.exec(line)) !== null) {
+      const year = m[1] ? parseInt(m[1], 10) : defaultYear;
+      const month = parseInt(m[2], 10);
+      const day = parseInt(m[3], 10);
+      if (month < 1 || month > 12 || day < 1 || day > 31) continue;
+
+      let hour = 17;
+      let minute = 0;
+      let hasExplicitTime = false;
+      if (m[5]) {
+        hasExplicitTime = true;
+        hour = parseInt(m[5], 10);
+        minute = m[6] ? parseInt(m[6], 10) : (m[7] ? parseInt(m[7], 10) : 0);
+        if ((m[4] === "下午" || m[4] === "晚上") && hour < 12) hour += 12;
+      }
+
+      const isoDate = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      const timeStr = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+      const key = `${isoDate} ${timeStr}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      let label = "材料提交截止";
+      if (/面试/.test(line)) label = "面试时间";
+      else if (/答辩/.test(line)) label = "答辩时间";
+      else if (/考试/.test(line)) label = "考试时间";
+      else if (/讲座/.test(line)) label = "讲座时间";
+      else if (/纸质版/.test(line)) label = "纸质版材料提交截止";
+      else if (/电子版/.test(line)) label = "电子版材料提交截止";
+      else if (/报名/.test(line)) label = "报名截止";
+
+      deadlines.push({
+        label,
+        isoDate,
+        timeStr,
+        hasExplicitTime,
+        display: `${year}年${month}月${day}日 ${hasExplicitTime ? timeStr : "(全天/默认17:00前)"}`,
+        sourceQuote: line,
+      });
+    }
+  }
+  return deadlines;
+}
+
+const DELIVERABLE_CATALOG = [
+  { key: "application_form", name: "申请表 / 报名表", match: /(?:申请表|报名表|推荐表|申报表|登记表|评优表)/, defaultFolder: "01_核心表格", keywords: ["申请表", "报名表", "推荐表", "申报表", "登记表", "评优表", "application", "form"] },
+  { key: "transcript", name: "成绩单 / 排名证明", match: /(?:成绩单|排名证明|绩点证明|教务系统成绩)/, defaultFolder: "02_证明材料", keywords: ["成绩", "绩点", "排名", "transcript", "gpa"] },
+  { key: "photos", name: "活动照片 / 图片材料", match: /(?:照片|实拍图|活动图|现场图|合影|证件照|图片材料)/, defaultFolder: "03_活动照片", keywords: ["照片", "合影", "现场", "活动", "实拍", "photo", "img", "pic", "image"] },
+  { key: "report", name: "个人事迹 / 实践报告 / 总结", match: /(?:事迹材料|实践报告|总结报告|调研报告|自荐信|个人陈述|心得体会|论文|作业报告)/, defaultFolder: "01_核心材料", keywords: ["事迹", "报告", "总结", "调研", "自荐", "陈述", "心得", "作业", "report", "essay"] },
+  { key: "resume", name: "个人简历", match: /(?:个人简历|中文简历|英文简历|简历)/, defaultFolder: "01_简历", keywords: ["简历", "resume", "cv"] },
+  { key: "portfolio", name: "作品集 / 项目附件", match: /(?:作品集|项目展示|demo|作品附件|代码压缩包)/i, defaultFolder: "02_作品与附件", keywords: ["作品集", "作品", "portfolio", "项目", "demo"] },
+  { key: "certificate", name: "获奖证书 / 佐证材料", match: /(?:获奖证书|证书扫描|佐证材料|证明材料|承诺书|推荐信|在读证明|实习证明|发票|报销凭证)/, defaultFolder: "02_证明材料", keywords: ["证书", "获奖", "佐证", "证明", "承诺书", "推荐信", "发票", "凭证", "cert", "award"] },
+  { key: "summary_sheet", name: "信息汇总表", match: /(?:汇总表|统计表|一览表|明细表)/, defaultFolder: "01_核心表格", keywords: ["汇总", "统计", "一览", "明细", "sheet", "summary"] },
+];
+
+const MANUAL_CHECK_TRIGGERS = [
+  { key: "signature", name: "签字与盖章核验", re: /(?:手写签字|本人签字|签字|盖章|公章|院章|辅导员审核|导师签字|班主任签字)/, reason: "是否已手写签字或加盖有效公章，无法通过程序自动识别，必须由你本人核对原件/扫描件。" },
+  { key: "paper_copy", name: "纸质版打印与装订", re: /(?:纸质版|纸质材料|A4\s*打印|双面打印|装订|交至.*办公室|现场提交)/i, reason: "纸质版打印质量、装订顺序及线下递交状态无法由本地文件校验代替，请提交前逐项核对。" },
+  { key: "content_quality", name: "内容真实性与图文对应", re: /(?:文字说明|图文对应|真实反映|原创|严禁抄袭|内容详实|无错别字|清晰可辨|正面免冠)/, reason: "文字内容质量、真实性、清晰度与照片配文是否一一对应，属于主观/语义要求，必须人工目视确认。" },
+];
+
+/**
+ * Extract structured, source-traceable check rules from raw notice text.
+ */
+export function extractRulesFromNotice(noticeText = "") {
+  const lines = splitNoticeLines(noticeText);
+  if (lines.length === 0) {
+    return {
+      title: "未命名检查清单",
+      deadlines: [],
+      globalNamingPattern: "",
+      needZip: false,
+      submissionMode: "electronic",
+      rules: [],
+      warnings: ["通知内容为空，请粘贴通知或导入文档。"],
+    };
+  }
+
+  // Infer clean title from first non-bullet line
+  const rawTitle = lines[0].replace(/^[#*\-\d、.\s]+/, "").replace(/^关于/, "").trim();
+  const title = rawTitle.length > 36 ? rawTitle.slice(0, 36) + "…" : (rawTitle || "材料提交自查清单");
+
+  const deadlines = extractDeadlines(lines);
+  let globalNamingPattern = "";
+  let globalMaxSize = null;
+  let needZip = false;
+  let hasPaper = false;
+  let hasElectronic = false;
+
+  for (const line of lines) {
+    if (!globalNamingPattern) {
+      const p = extractNamingPattern(line);
+      if (p && !/(?:照片|图片|附件\d)/.test(p)) globalNamingPattern = p;
+    }
+    if (/(?:打包|压缩包|zip|rar)/i.test(line)) needZip = true;
+    if (/(?:纸质版|纸质材料|A4打印|交至.*室)/i.test(line)) hasPaper = true;
+    if (/(?:电子版|发送至|邮箱|系统上传|线上提交|网盘|压缩包|PDF|Word)/i.test(line)) hasElectronic = true;
+    if (/(?:总大小|压缩包.*不超过|单文件.*不超过|所有文件.*不超过)/.test(line)) {
+      const s = parseSizeConstraints(line);
+      if (s.maxSizeBytes) globalMaxSize = s.maxSizeBytes;
+    }
+  }
+
+  const rules = [];
+  const addedKeys = new Set();
+  let ruleSeq = 1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // Skip pure title line unless notice is only 1-2 lines long
+    if (i === 0 && lines.length >= 3 && !/(?:需提交|提交以下|材料如下|PDF|Word|照片|申请表|简历)/i.test(line)) {
+      continue;
+    }
+
+    // Check deliverables in catalog (for numbered 'A或B' lines like '4. 获奖证书或生活照 2 张', merge into one unified rule!)
+    const matchedCatalogItems = DELIVERABLE_CATALOG.filter((item) => item.match.test(line));
+    const isNumberedOrClause = /^(?:\d+|[一二三四五六七八九十]+)[.、)）\s]/.test(line) && /或|\/|以及|及/.test(line);
+    const itemsToProcess = (matchedCatalogItems.length > 1 && isNumberedOrClause)
+      ? [
+          matchedCatalogItems.find((x) => x.key === "photos" && /(?:张|分辨率|横屏|竖屏|jpg|png)/i.test(line)) ||
+          matchedCatalogItems[0],
+        ]
+      : matchedCatalogItems;
+    const mergedExtraKeywords = (matchedCatalogItems.length > 1 && isNumberedOrClause)
+      ? matchedCatalogItems.flatMap((x) => x.keywords)
+      : [];
+
+    for (const item of itemsToProcess) {
+      // Avoid duplicate generic entries unless a distinct specific name appears
+      const exactLabelMatch = line.match(new RegExp(`([\\u4e00-\\u9fffA-Za-z0-9]{0,8}${item.match.source.replace(/^\(\?:/, "(?:")})`));
+      const specificName = exactLabelMatch && exactLabelMatch[1].length >= 2 && exactLabelMatch[1].length <= 16
+        ? exactLabelMatch[1]
+        : item.name;
+      const dedupKey = `${item.key}:${specificName}`;
+      if (addedKeys.has(item.key) && addedKeys.has(dedupKey)) continue;
+      // If same broad category already added on an earlier line, merge extra constraints into existing rule instead of duplicating
+      const existing = rules.find((r) => r.catalogKey === item.key && r.autoCheckable);
+      const exts = parseAllowedExtensions(line);
+      const { minSizeBytes, maxSizeBytes } = parseSizeConstraints(line);
+      const { minWidth, minHeight, maxWidth, maxHeight, orientation } = parseImageConstraints(line);
+      const { minCount, maxCount } = parseCountConstraint(line);
+      const lineNaming = extractNamingPattern(line);
+      const folderMatch = line.match(/(?:放入|归类至|存放在|建立)[「“"'`]?([\u4e00-\u9fffA-Za-z0-9_\-]{2,16})[」”"'`]?\s*文件夹/);
+
+      if (existing) {
+        if (exts.length > 0 && existing.allowedExts.length === 0) existing.allowedExts = exts;
+        if (maxSizeBytes && !existing.maxSizeBytes) existing.maxSizeBytes = maxSizeBytes;
+        if (minSizeBytes && !existing.minSizeBytes) existing.minSizeBytes = minSizeBytes;
+        if (minWidth && !existing.minWidth) existing.minWidth = minWidth;
+        if (minHeight && !existing.minHeight) existing.minHeight = minHeight;
+        if (maxWidth && !existing.maxWidth) existing.maxWidth = maxWidth;
+        if (maxHeight && !existing.maxHeight) existing.maxHeight = maxHeight;
+        if (orientation && !existing.orientation) existing.orientation = orientation;
+        if (minCount > existing.minCount) existing.minCount = minCount;
+        if (maxCount && !existing.maxCount) existing.maxCount = maxCount;
+        if (lineNaming && !existing.namingPattern) existing.namingPattern = lineNaming;
+        if (folderMatch) existing.folder = folderMatch[1];
+        if (!existing.sourceQuote.includes(line)) {
+          existing.sourceQuote = `${existing.sourceQuote}\n${line}`;
+        }
+        continue;
+      }
+
+      addedKeys.add(item.key);
+      addedKeys.add(dedupKey);
+      const optional = /(?:如有|可选|非必需|自愿提交|获奖者提供)/.test(line);
+
+      rules.push({
+        id: `r_${ruleSeq++}`,
+        catalogKey: item.key,
+        name: specificName,
+        required: !optional,
+        minCount,
+        maxCount,
+        allowedExts: exts,
+        maxSizeBytes: maxSizeBytes || null,
+        minSizeBytes,
+        minWidth,
+        minHeight,
+        maxWidth,
+        maxHeight,
+        orientation,
+        namingPattern: lineNaming || "",
+        folder: folderMatch ? folderMatch[1] : (needZip ? item.defaultFolder : ""),
+        keywords: Array.from(new Set([specificName, ...item.keywords, ...mergedExtraKeywords])),
+        autoCheckable: true,
+        humanCheckReason: "",
+        sourceQuote: line,
+        sourceLineIndex: i,
+      });
+    }
+
+    // Check explicit manual / unverifiable requirements (NEVER falsely auto-passed!)
+    for (const mItem of MANUAL_CHECK_TRIGGERS) {
+      if (mItem.re.test(line) && !addedKeys.has(`manual:${mItem.key}`)) {
+        addedKeys.add(`manual:${mItem.key}`);
+        rules.push({
+          id: `r_${ruleSeq++}`,
+          catalogKey: `manual_${mItem.key}`,
+          name: mItem.name,
+          required: true,
+          minCount: 0,
+          maxCount: null,
+          allowedExts: [],
+          maxSizeBytes: null,
+          minSizeBytes: null,
+          minWidth: null,
+          minHeight: null,
+          maxWidth: null,
+          maxHeight: null,
+          orientation: null,
+          namingPattern: "",
+          folder: "",
+          keywords: [],
+          autoCheckable: false,
+          humanCheckReason: mItem.reason,
+          sourceQuote: line,
+          sourceLineIndex: i,
+        });
+      }
+    }
+  }
+
+  // Apply global naming pattern & global max size as sensible defaults where individual rules didn't override
+  for (const r of rules) {
+    if (r.autoCheckable && !r.namingPattern && globalNamingPattern) {
+      r.namingPattern = globalNamingPattern.replace(/材料名称|材料名|文件名/, r.name);
+    }
+    if (r.autoCheckable && !r.maxSizeBytes && globalMaxSize && r.catalogKey !== "photos") {
+      // Only attach global single-file size limit when phrasing specifically says 单文件
+      if (/单文件|单个文件/.test(noticeText)) r.maxSizeBytes = globalMaxSize;
+    }
+  }
+
+  const warnings = [];
+  if (rules.filter((r) => r.autoCheckable).length === 0) {
+    warnings.push("未能从通知中自动识别出具体材料条目，你可以点击下方「+ 手动添加规则」补充要求。");
+  }
+  if (hasPaper) {
+    warnings.push("通知包含「纸质版/线下提交」要求，已自动加入人工核实清单。");
+  }
+
+  return {
+    title,
+    deadlines,
+    globalNamingPattern,
+    needZip,
+    submissionMode: hasPaper && hasElectronic ? "both" : (hasPaper ? "paper" : "electronic"),
+    rules,
+    warnings,
+  };
+}
+
+/**
+ * Compare Original Notice vs Supplementary Notice to surface conflicts, deadline shifts,
+ * new/changed requirements, and ambiguous priority warnings — each with dual source quotes!
+ */
+export function compareNotices(baseText = "", suppText = "") {
+  const basePlan = extractRulesFromNotice(baseText);
+  const suppPlan = extractRulesFromNotice(suppText);
+  const changes = [];
+
+  // 1. Deadline comparison
+  const baseDl = basePlan.deadlines[0] || null;
+  const suppDl = suppPlan.deadlines[0] || null;
+  if (baseDl && suppDl && (baseDl.isoDate !== suppDl.isoDate || baseDl.timeStr !== suppDl.timeStr)) {
+    const t1 = new Date(`${baseDl.isoDate}T${baseDl.timeStr}:00`).getTime();
+    const t2 = new Date(`${suppDl.isoDate}T${suppDl.timeStr}:00`).getTime();
+    const diffDays = Math.round((t2 - t1) / (24 * 3600 * 1000));
+    const direction = t2 < t1
+      ? `提前了 ${Math.max(1, Math.abs(diffDays))} 天`
+      : (t2 > t1 ? `推迟了 ${Math.max(1, Math.abs(diffDays))} 天` : "具体时刻发生变化");
+
+    const explicitOverride = /(?:以本补充通知为准|以学院要求为准|调整为|现调整至|变更为|改为)/.test(suppText);
+    changes.push({
+      id: "diff_deadline",
+      field: "截止时间",
+      severity: "high",
+      summary: `截止时间发生变化（${direction}）：${baseDl.display} → ${suppDl.display}`,
+      before: baseDl.display,
+      after: suppDl.display,
+      baseQuote: baseDl.sourceQuote,
+      suppQuote: suppDl.sourceQuote,
+      needsVerification: !explicitOverride,
+      advice: explicitOverride
+        ? "补充通知已写明调整后的时间，建议以最新截止时间为准并同步更新手机日历。"
+        : "两份通知截止时间不一致且未明确写明谁优先，请立刻向辅导员或负责人核实（保险起见先按更早时间准备）。",
+    });
+  } else if (!baseDl && suppDl) {
+    changes.push({
+      id: "diff_deadline_added",
+      field: "截止时间",
+      severity: "high",
+      summary: `补充通知明确了截止时间：${suppDl.display}`,
+      before: "原通知未明确提及",
+      after: suppDl.display,
+      baseQuote: "原通知未找到明确截止时间",
+      suppQuote: suppDl.sourceQuote,
+      needsVerification: false,
+      advice: "请记下该时间并导出至日历。",
+    });
+  }
+
+  // 2. Submission mode change (e.g. electronic-only -> added paper copy)
+  if (basePlan.submissionMode !== suppPlan.submissionMode && suppPlan.submissionMode !== "electronic") {
+    const modeLabel = (m) => ({ electronic: "仅电子版", paper: "纸质版", both: "电子版 + 纸质版" }[m] || m);
+    const paperQuote = splitNoticeLines(suppText).find((l) => /纸质|打印|办公室/.test(l)) || suppText.slice(0, 80);
+    const baseModeQuote = splitNoticeLines(baseText).find((l) => /电子版|邮箱|上传|提交/.test(l)) || "原通知仅提及电子版提交";
+    changes.push({
+      id: "diff_submission_mode",
+      field: "提交形式",
+      severity: "high",
+      summary: `提交形式变更：${modeLabel(basePlan.submissionMode)} → ${modeLabel(suppPlan.submissionMode)}`,
+      before: modeLabel(basePlan.submissionMode),
+      after: modeLabel(suppPlan.submissionMode),
+      baseQuote: baseModeQuote,
+      suppQuote: paperQuote,
+      needsVerification: true,
+      advice: "补充通知增加了线下/纸质材料要求，请提前预留打印和签字盖章时间。",
+    });
+  }
+
+  // 3. Naming rule change
+  if (basePlan.globalNamingPattern && suppPlan.globalNamingPattern && basePlan.globalNamingPattern !== suppPlan.globalNamingPattern) {
+    const baseQuote = splitNoticeLines(baseText).find((l) => l.includes(basePlan.globalNamingPattern) || /命名/.test(l)) || basePlan.globalNamingPattern;
+    const suppQuote = splitNoticeLines(suppText).find((l) => l.includes(suppPlan.globalNamingPattern) || /命名/.test(l)) || suppPlan.globalNamingPattern;
+    changes.push({
+      id: "diff_naming",
+      field: "文件命名规范",
+      severity: "medium",
+      summary: `命名规则变动：「${basePlan.globalNamingPattern}」→「${suppPlan.globalNamingPattern}」`,
+      before: basePlan.globalNamingPattern,
+      after: suppPlan.globalNamingPattern,
+      baseQuote,
+      suppQuote,
+      needsVerification: true,
+      advice: "两份通知命名格式不同，请确认最终提交渠道要求的命名格式后再一键改名。",
+    });
+  }
+
+  // 4. Template version update warning
+  const tplLine = splitNoticeLines(suppText).find((l) => /(?:新版|更新.*模板|旧版作废|使用新表|v2|202\d新版)/i.test(l));
+  if (tplLine) {
+    changes.push({
+      id: "diff_template",
+      field: "附件模板版本",
+      severity: "high",
+      summary: "补充通知提示表格/模板已更新，请核对是否填了旧版附件",
+      before: "原通知附件模板",
+      after: "补充通知提及新版模板",
+      baseQuote: splitNoticeLines(baseText).find((l) => /申请表|模板|附件/.test(l)) || "原通知附件",
+      suppQuote: tplLine,
+      needsVerification: true,
+      advice: "请务必对照最新模板重新核对表头与版本号，防止因填错旧表被打回。",
+    });
+  }
+
+  // 5. Compare deliverables (added rules & tightened constraints)
+  const baseByKey = new Map(basePlan.rules.map((r) => [r.catalogKey, r]));
+  for (const sr of suppPlan.rules) {
+    const br = baseByKey.get(sr.catalogKey);
+    if (!br) {
+      changes.push({
+        id: `diff_add_${sr.catalogKey}`,
+        field: "新增材料 / 要求",
+        severity: "high",
+        summary: `补充通知新增一项要求：「${sr.name}」`,
+        before: "原通知未要求",
+        after: sr.name,
+        baseQuote: "原通知未提及此项",
+        suppQuote: sr.sourceQuote,
+        needsVerification: false,
+        advice: sr.autoCheckable ? "请准备该材料并加入检查清单。" : sr.humanCheckReason,
+      });
+      continue;
+    }
+
+    if (sr.autoCheckable && br.autoCheckable) {
+      // Count change
+      if (sr.minCount !== br.minCount && sr.minCount > 1) {
+        changes.push({
+          id: `diff_cnt_${sr.catalogKey}`,
+          field: `${sr.name} · 数量`,
+          severity: "medium",
+          summary: `「${sr.name}」数量要求变化：至少 ${br.minCount} 份/张 → 至少 ${sr.minCount} 份/张`,
+          before: `${br.minCount}`,
+          after: `${sr.minCount}`,
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请按更严格的数量要求准备或向负责人确认。",
+        });
+      }
+      // Extension change
+      const bExt = br.allowedExts.slice().sort().join("/");
+      const sExt = sr.allowedExts.slice().sort().join("/");
+      if (sExt && bExt && sExt !== bExt) {
+        changes.push({
+          id: `diff_ext_${sr.catalogKey}`,
+          field: `${sr.name} · 格式`,
+          severity: "medium",
+          summary: `「${sr.name}」格式要求冲突：原要求 ${bExt.toUpperCase()} → 补充要求 ${sExt.toUpperCase()}`,
+          before: bExt.toUpperCase(),
+          after: sExt.toUpperCase(),
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "两份文件对格式要求不一致，请向负责人核实最终接收格式。",
+        });
+      }
+      // Size limit change
+      if (sr.maxSizeBytes && br.maxSizeBytes && sr.maxSizeBytes !== br.maxSizeBytes) {
+        const fmt = (b) => b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(1)}MB` : `${Math.round(b / 1024)}KB`;
+        changes.push({
+          id: `diff_size_${sr.catalogKey}`,
+          field: `${sr.name} · 大小限制`,
+          severity: "medium",
+          summary: `「${sr.name}」大小上限变动：${fmt(br.maxSizeBytes)} → ${fmt(sr.maxSizeBytes)}`,
+          before: fmt(br.maxSizeBytes),
+          after: fmt(sr.maxSizeBytes),
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: sr.maxSizeBytes > br.maxSizeBytes,
+          advice: "建议按更小的上限压缩副本，两边都稳妥。",
+        });
+      }
+      // Resolution change
+      if (sr.minWidth && br.minWidth && (sr.minWidth !== br.minWidth || sr.minHeight !== br.minHeight)) {
+        changes.push({
+          id: `diff_res_${sr.catalogKey}`,
+          field: `${sr.name} · 分辨率`,
+          severity: "medium",
+          summary: `「${sr.name}」分辨率要求变动：${br.minWidth}×${br.minHeight || "?"} → ${sr.minWidth}×${sr.minHeight || "?"}`,
+          before: `${br.minWidth}×${br.minHeight || "?"}`,
+          after: `${sr.minWidth}×${sr.minHeight || "?"}`,
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请使用原图确保达到更高的像素标准。",
+        });
+      }
+    }
+  }
+
+  return {
+    basePlan,
+    suppPlan,
+    changes,
+    summary: changes.length > 0
+      ? `共发现 ${changes.length} 处变化或冲突（其中 ${changes.filter((c) => c.needsVerification).length} 处建议向负责人核实优先级）`
+      : "未检测到明显的截止时间、材料条目或格式冲突，但涉及主观细则仍建议通读一遍补充通知。",
+  };
+}
+
+/**
+ * Generate RFC 5545 .ics calendar file content for extracted deadlines.
+ */
+export function buildIcsCalendar(title, deadlines) {
+  const safeTitle = String(title || "材料提交提醒").replace(/[\r\n,;]/g, " ");
+  const pad = (n) => String(n).padStart(2, "0");
+  const now = new Date();
+  const dtstamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+
+  const events = (deadlines || []).map((dl, idx) => {
+    const [y, m, d] = dl.isoDate.split("-").map(Number);
+    const [hh, mm] = (dl.timeStr || "17:00").split(":").map(Number);
+    const start = `${y}${pad(m)}${pad(d)}T${pad(hh)}${pad(mm)}00`;
+    const endH = Math.min(23, hh + 1);
+    const end = `${y}${pad(m)}${pad(d)}T${pad(endH)}${pad(mm)}00`;
+    const desc = String(dl.sourceQuote || "").replace(/[\r\n]+/g, " ").replace(/([,;\\])/g, "\\$1");
+    return [
+      "BEGIN:VEVENT",
+      `UID:checkmate-${y}${pad(m)}${pad(d)}-${idx}@checkmate-assistant`,
+      `DTSTAMP:${dtstamp}`,
+      `DTSTART:${start}`,
+      `DTEND:${end}`,
+      `SUMMARY:【帮我看看】${safeTitle} - ${dl.label}`,
+      `DESCRIPTION:通知原文：${desc}`,
+      "BEGIN:VALARM",
+      "TRIGGER:-P1D",
+      "ACTION:DISPLAY",
+      `DESCRIPTION:距离「${safeTitle}」截止还剩 24 小时，记得检查材料！`,
+      "END:VALARM",
+      "BEGIN:VALARM",
+      "TRIGGER:-PT2H",
+      "ACTION:DISPLAY",
+      `DESCRIPTION:距离「${safeTitle}」截止还剩 2 小时！`,
+      "END:VALARM",
+      "END:VEVENT",
+    ].join("\r\n");
+  });
+
+  return [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Checkmate Assistant//BangWoKanKan//ZH",
+    "CALSCALE:GREGORIAN",
+    ...events,
+    "END:VCALENDAR",
+    "",
+  ].join("\r\n");
+}
+
+function bytesToBase64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = typeof btoa === "function" ? btoa(bin) : Buffer.from(bytes).toString("base64");
+  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToBytes(str) {
+  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
+  if (typeof atob === "function") {
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(padded, "base64"));
+}
+
+/**
+ * Privacy-Locked Compact Share Link Codec:
+ * Encodes ONLY confirmed public checklist rules, title, deadlines, and per-rule source quotes.
+ * Omits null/empty fields and rehydrates catalog keywords on decode so URLs stay compact for WeChat/QQ.
+ * Structurally strips any user profile (name/studentId/college), uploaded files, or check results!
+ */
+export function encodeSharePayload(plan) {
+  const manualReasonKeys = new Set(MANUAL_CHECK_TRIGGERS.map((m) => `manual_${m.key}`));
+  const compactRules = (plan.rules || []).slice(0, 20).map((r) => {
+    const obj = { nm: r.name };
+    if (r.catalogKey) obj.ck = r.catalogKey;
+    if (!r.required) obj.rq = 0;
+    if (!r.autoCheckable) {
+      obj.ac = 0;
+      if (r.humanCheckReason && !manualReasonKeys.has(r.catalogKey)) {
+        obj.hr = r.humanCheckReason.slice(0, 60);
+      }
+    } else {
+      if (r.minCount && r.minCount !== 1) obj.mn = r.minCount;
+      if (r.maxCount != null) obj.mx = r.maxCount;
+      if (r.allowedExts?.length) obj.ex = r.allowedExts.slice(0, 6);
+      if (r.maxSizeBytes != null) obj.ms = r.maxSizeBytes;
+      if (r.minSizeBytes != null) obj.mns = r.minSizeBytes;
+      if (r.minWidth != null) obj.mw = r.minWidth;
+      if (r.minHeight != null) obj.mh = r.minHeight;
+      if (r.maxWidth != null) obj.xw = r.maxWidth;
+      if (r.maxHeight != null) obj.xh = r.maxHeight;
+      if (r.orientation) obj.or = r.orientation;
+      if (r.namingPattern) obj.np = r.namingPattern;
+      if (r.folder) obj.fd = r.folder;
+      const inCatalog = DELIVERABLE_CATALOG.some((c) => c.key === r.catalogKey);
+      if (!inCatalog && r.keywords?.length) obj.kw = r.keywords.slice(0, 6);
+    }
+    if (r.sourceQuote) obj.sq = String(r.sourceQuote).split("\n")[0].slice(0, 55);
+    return obj;
+  });
+
+  const sanitized = {
+    v: 1,
+    t: String(plan.title || "材料自查清单").slice(0, 42),
+    r: compactRules,
+  };
+  if (plan.globalNamingPattern) sanitized.m = String(plan.globalNamingPattern).slice(0, 40);
+  if (plan.needZip) sanitized.z = 1;
+  if (plan.deadlines?.length) {
+    sanitized.d = plan.deadlines.slice(0, 3).map((d) => ({
+      l: d.label,
+      i: d.isoDate,
+      tm: d.timeStr,
+      dp: d.display,
+    }));
+  }
+
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(sanitized));
+  return bytesToBase64Url(jsonBytes);
+}
+
+export function decodeSharePayload(encoded) {
+  if (!encoded) return null;
+  const bytes = base64UrlToBytes(encoded.trim());
+  const raw = JSON.parse(new TextDecoder("utf-8").decode(bytes));
+  if (!raw || raw.v !== 1 || !Array.isArray(raw.r)) {
+    throw new Error("共享清单链接无效或版本不兼容");
+  }
+  const catMap = new Map(DELIVERABLE_CATALOG.map((c) => [c.key, c.keywords]));
+  const manualMap = new Map(MANUAL_CHECK_TRIGGERS.map((m) => [`manual_${m.key}`, m.reason]));
+  return {
+    title: raw.t || "共享材料自查清单",
+    globalNamingPattern: raw.m || "",
+    needZip: Boolean(raw.z),
+    noticeText: raw.n || "",
+    deadlines: (raw.d || []).map((d) => ({
+      label: d.l,
+      isoDate: d.i,
+      timeStr: d.tm,
+      display: d.dp,
+      sourceQuote: d.q || "",
+    })),
+    rules: raw.r.map((r, idx) => {
+      const auto = r.ac === undefined ? true : Boolean(r.ac);
+      const ck = r.ck || "";
+      const name = r.nm || `材料 ${idx + 1}`;
+      const rehydratedKw = Array.from(new Set([name, ...(r.kw || []), ...(catMap.get(ck) || [])]));
+      return {
+        id: r.id || `sr_${idx + 1}`,
+        catalogKey: ck,
+        name,
+        required: r.rq === undefined ? true : Boolean(r.rq),
+        minCount: auto ? (r.mn ?? 1) : 0,
+        maxCount: r.mx ?? null,
+        allowedExts: r.ex || [],
+        maxSizeBytes: r.ms ?? null,
+        minSizeBytes: r.mns ?? null,
+        minWidth: r.mw ?? null,
+        minHeight: r.mh ?? null,
+        maxWidth: r.xw ?? null,
+        maxHeight: r.xh ?? null,
+        orientation: r.or || null,
+        namingPattern: r.np || "",
+        folder: r.fd || "",
+        keywords: rehydratedKw,
+        autoCheckable: auto,
+        humanCheckReason: r.hr || manualMap.get(ck) || (auto ? "" : "该项需由你本人人工目视核实。"),
+        sourceQuote: r.sq || "",
+      };
+    }),
+  };
+}
