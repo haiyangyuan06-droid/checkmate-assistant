@@ -20,6 +20,8 @@ import {
   compareNotices,
   decodeSharePayload,
   encodeSharePayloadWithMeta,
+  formatSharePlaintextPreview,
+  isExportableDeadline,
   extractRulesFromNotice,
 } from "./rule_engine.js";
 
@@ -52,6 +54,9 @@ function revokeFileUrls(f) {
 function invalidateShareState(reason = "") {
   state.lastShareUrl = "";
   state.lastShareMeta = null;
+  if($("share-ack"))$("share-ack").checked=false;
+  if($("share-ack-row"))$("share-ack-row").classList.add("hidden");
+  $("btn-copy-url").disabled=true; $("btn-copy-msg").disabled=true; $("btn-preview-shared").disabled=true;
   const out = $("share-output");
   if (out) out.classList.add("hidden");
   const prevBtn = $("btn-preview-shared");
@@ -65,7 +70,9 @@ function invalidateShareState(reason = "") {
   const piiEl = $("share-pii-warning");
   if (piiEl) piiEl.classList.add("hidden");
   const plainEl = $("share-plaintext-preview");
-  if (plainEl) plainEl.classList.add("hidden");
+  if (plainEl) {plainEl.classList.add("hidden");plainEl.textContent="";}
+  if(piiEl)piiEl.textContent="";
+  if(truncEl)truncEl.textContent="";
   if (reason) showToast(reason);
 }
 
@@ -163,7 +170,7 @@ function syncProfileInputs() {
   $("prof-extra-school").classList.toggle("hidden", !/学校|院校/.test(allNaming));
 }
 
-function readNoticeAndBuildPlan(text, sourceAlertMsg = "") {
+function readNoticeAndBuildPlan(text, sourceAlertMsg = "", requiresPdfReview = false) {
   state.noticeText = text.trim();
   $("notice-textarea").value = state.noticeText;
 
@@ -183,7 +190,13 @@ function readNoticeAndBuildPlan(text, sourceAlertMsg = "") {
   }
 
   state.plan = extractRulesFromNotice(state.noticeText);
+  if(requiresPdfReview) {
+    for(const d of state.plan.deadlines) {d.needsConfirmation=true;d.reviewReason=[d.reviewReason,"PDF 字形顺序、表格与未识别页面须人工核对"].filter(Boolean).join("、");}
+    state.plan.warnings.push("PDF 提取不能保证页面内容或字形顺序完整，必须对照原件核对全部材料与日期。");
+    state.plan.rules.push({id:"r_pdf_review",catalogKey:"manual_pdf_review",name:"PDF 原文与检查清单完整性核实",required:true,minCount:0,allowedExts:[],keywords:[],autoCheckable:false,humanCheckReason:"请对照所有 PDF 页面核实材料要求、截止时间、表格和可能漏掉的扫描内容，未核实前不能全部通过。",sourceQuote:""});
+  }
   state.manualChecks = Object.create(null);
+  state.manualAssignments = Object.create(null);
   state.customTargetNames = Object.create(null);
   invalidateShareState();
   syncProfileInputs();
@@ -252,7 +265,7 @@ async function handleSmartDrop(fileList) {
   if (noticeCandidates.length > 0) {
     const res = await readNoticeFile(noticeCandidates[0]);
     if (res.ok) {
-      readNoticeAndBuildPlan(res.text, res.warning);
+      readNoticeAndBuildPlan(res.text, res.warning, res.kind==="pdf" || res.needsManualReview);
       msgs.push(`已读取通知「${res.fileName}」并提取 ${state.plan.rules.length} 条要求`);
     } else {
       feedback.textContent = res.warning;
@@ -332,20 +345,24 @@ function renderAll() {
     return;
   }
 
-  // Deadlines bar
+  // Candidate dates are displayed as needing confirmation, never promoted to actionable events.
   const dls = state.plan.deadlines || [];
-  if (dls.length > 0) {
-    $("deadline-strip").classList.remove("hidden");
-    $("deadline-list").innerHTML = dls
-      .map((d) => `<div class="deadline-item">⏰ ${escapeHtml(d.label)}：${escapeHtml(d.display)}</div>`)
-      .join("");
-  } else {
-    $("deadline-strip").classList.add("hidden");
-  }
+  $("deadline-strip").classList.remove("hidden");
+  $("btn-add-deadline").classList.toggle("hidden",state.sharedMode);
+  const staleNotice=!state.sharedMode&&$("notice-textarea").value.trim()!==state.noticeText;
+  $("btn-export-ics").disabled=staleNotice||!dls.some(isExportableDeadline);
+  $("deadline-list").innerHTML=dls.length?dls.map((d,idx)=>{
+    const pending=!isExportableDeadline(d);
+    const info=pending?"待人工确认："+(d.reviewReason||"日期或时刻未明确"):(d.userConfirmed?"已人工确认":"按原文提取");
+    const edit=pending||(!state.sharedMode&&d.userConfirmed)
+      ? '<div class="btn-row"><label>日期 <input type="date" data-deadline-date="'+idx+'" value="'+escapeHtml(d.isoDate||"")+'"></label><label>时刻 <input type="time" data-deadline-time="'+idx+'" value="'+escapeHtml(d.timeStr||"")+'"></label><button class="btn btn-sm" data-action="confirm-deadline" data-deadline="'+idx+'" type="button">对照原文确认</button></div>'
+      : (!state.sharedMode?'<button class="btn btn-sm" type="button" data-action="edit-deadline" data-deadline="'+idx+'">核对/修正</button>':"");
+    return '<div class="deadline-item">⏰ '+escapeHtml(d.label)+'：'+escapeHtml(d.display||"未确认日期")+' <small>（'+escapeHtml(info)+'）</small>'+ (pending&&d.sourceQuote?'<div class="quote-box">'+escapeHtml(d.sourceQuote)+'</div>':"")+edit+'</div>';
+  }).join(""):'<div class="deadline-item">暂无可确认的截止时间，请核对通知；没有有效事件时不能导出日历。</div>';
 
   // Rules card
   $("plan-title-display").textContent = state.sharedMode
-    ? `${state.plan.title}（已确认的公开规则）`
+    ? `${state.plan.title}（共享规则，请核对来源与原通知）`
     : `核对检查清单：${state.plan.title}`;
 
   const warnBox = $("rules-warning");
@@ -364,8 +381,8 @@ function renderAll() {
         <div class="item-name">${escapeHtml(r.name)}</div>
         <div style="display:flex; gap:4px; flex-shrink:0;">
           ${r.sourceQuote ? `<button class="btn btn-sm btn-ghost" type="button" data-action="quote" data-rule="${rid}">看原文</button>` : ""}
-          ${!state.sharedMode ? `<button class="btn btn-sm btn-ghost" type="button" data-action="edit-rule" data-rule="${rid}">修改</button>` : ""}
-          ${!state.sharedMode ? `<button class="btn btn-sm btn-ghost" type="button" data-action="del-rule" data-rule="${rid}">删</button>` : ""}
+          ${!state.sharedMode && r.catalogKey!=="manual_pdf_review" ? `<button class="btn btn-sm btn-ghost" type="button" data-action="edit-rule" data-rule="${rid}">修改</button>` : ""}
+          ${!state.sharedMode && r.catalogKey!=="manual_pdf_review" ? `<button class="btn btn-sm btn-ghost" type="button" data-action="del-rule" data-rule="${rid}">删</button>` : ""}
         </div>
       </div>
       <div class="tag-row">${renderRuleSpecTags(r)}</div>
@@ -394,7 +411,8 @@ function renderAll() {
   $("stat-manual").textContent = ev.summary.manualPending;
 
   const verdictEl = $("overall-verdict-banner");
-  if (state.files.length === 0) {
+  if(staleNotice){verdictEl.className="alert warn";verdictEl.textContent="通知正文已修改，以下仍是旧清单，请重新提取后再核验。";}
+  else if (state.files.length === 0) {
     verdictEl.className = "alert";
     verdictEl.textContent = "请点击上方「+ 选择材料 / 照片」放入你准备好的文件，程序会自动逐项比对。";
   } else if (ev.summary.overallReady) {
@@ -567,6 +585,8 @@ function openRuleEditor(rule = null) {
   $("ed-required").checked = rule ? rule.required !== false : true;
   $("ed-manual").checked = rule ? !rule.autoCheckable : false;
   $("ed-human-reason").value = rule?.humanCheckReason || "";
+  $("ed-resolve-conflict").checked=false;
+  $("ed-resolve-conflict-row").classList.toggle("hidden",!rule?.conflicts?.length);
   $("rule-editor").classList.remove("hidden");
   $("ed-name").focus();
 }
@@ -637,6 +657,7 @@ function saveRuleFromEditor() {
   const ruleId = existing ? existing.id : `r_custom_${Date.now()}`;
   const updated = {
     ...(existing || {}),
+    conflicts: $("ed-resolve-conflict").checked ? [] : (existing?.conflicts||[]),
     id: ruleId,
     catalogKey: existing ? (existing.catalogKey || "custom") : `custom_${Date.now()}`,
     name,
@@ -734,34 +755,25 @@ function renderShareTab() {
   }
 }
 
-function formatSharePlaintextPreview(payloadObj) {
-  const lines = [`标题：${payloadObj.t}`];
-  if (payloadObj.m) lines.push(`全局命名：${payloadObj.m}`);
-  if (payloadObj.d?.length) {
-    lines.push(`截止时间：${payloadObj.d.map((d) => `${d.i} ${d.tm}（${d.l}）`).join("；")}`);
-  }
-  lines.push(`规则数：${(payloadObj.r || []).length} 条`);
-  (payloadObj.r || []).forEach((r, idx) => {
-    const mode = r.ac === 0 ? "[人工核实]" : "[自动检查]";
-    const sq = r.sq ? ` ｜ 原文摘录：${r.sq}` : "";
-    lines.push(`  ${idx + 1}. ${mode} ${r.nm}${r.np ? `（命名：${r.np}）` : ""}${sq}`);
-  });
-  return lines.join("\n");
-}
-
 function generateShareLink() {
   if (!state.plan) return;
+  if(!state.sharedMode && $("notice-textarea").value.trim()!==state.noticeText) {showToast("通知正文已改变，须重新提取后才可分享");return;}
+  if(state.plan.rules.some(r=>r.conflicts?.length)) {showToast("仍有冲突规则，请核实并修正规则后再分享");return;}
   const includeQuotes = $("opt-share-quotes") ? $("opt-share-quotes").checked : false;
   const meta = encodeSharePayloadWithMeta(state.plan, { includeQuotes });
+  $("share-ack").checked=false;
+  $("share-ack-row").classList.toggle("hidden",meta.piiFindings.length===0);
+  for(const id of ["btn-copy-url","btn-copy-msg","btn-preview-shared"]) $(id).disabled=meta.piiFindings.length>0;
   const baseUrl = window.location.href.split("#")[0];
   const shareUrl = `${baseUrl}#check=${meta.encoded}`;
   state.lastShareUrl = shareUrl;
   state.lastShareMeta = meta;
 
   const truncEl = $("share-truncation-warning");
-  if (meta.truncatedRules > 0 || meta.truncatedDeadlines > 0) {
+  if (meta.truncatedRules > 0 || meta.truncatedDeadlines > 0 || meta.truncatedFields?.length) {
     const parts = [];
     if (meta.truncatedRules > 0) parts.push(`规则超出 20 条上限，已省略最后 ${meta.truncatedRules} 条`);
+    if(meta.truncatedFields?.length)parts.push("字段过长或数量超限："+meta.truncatedFields.join("、")+"（请核对最终明文）");
     if (meta.truncatedDeadlines > 0) parts.push(`截止时间超出 3 个上限，已省略最后 ${meta.truncatedDeadlines} 个`);
     truncEl.textContent = `⚠ 注意：${parts.join("；")}。如需完整分发请拆分清单。`;
     truncEl.classList.remove("hidden");
@@ -777,7 +789,7 @@ function generateShareLink() {
     piiEl.classList.add("hidden");
   }
 
-  const dlText = meta.payloadObj.d?.[0] ? `\n⏰ 截止时间：${meta.payloadObj.d[0].dp}` : "";
+  const dlText = meta.payloadObj.d?.find(d=>!d.pc&&d.i&&d.tm) ? `\n⏰ 截止时间：${meta.payloadObj.d.find(d=>!d.pc&&d.i&&d.tm).dp}` : "";
   const msg = `【${meta.payloadObj.t}】材料自查链接${dlText}\n请大家提交前点开链接自查一下有没有漏文件、错格式或命名不对（免注册，材料只在自己手机本地检查，不上传任何服务器，还能一键改名打包 ZIP）：\n${shareUrl}`;
 
   $("share-plaintext-preview").textContent = formatSharePlaintextPreview(meta.payloadObj);
@@ -847,6 +859,7 @@ function exitSharedMode({ restoreDraft = true } = {}) {
   $("btn-add-rule").classList.remove("hidden");
 
   if (restoreDraft && state.savedAuthorDraft) {
+    state.files.forEach(revokeFileUrls);
     const d = state.savedAuthorDraft;
     state.savedAuthorDraft = null;
     state.noticeText = d.noticeText;
@@ -925,7 +938,7 @@ function bindEvents() {
     if (!f) return;
     const res = await readNoticeFile(f);
     if (res.ok) {
-      readNoticeAndBuildPlan(res.text, res.warning);
+      readNoticeAndBuildPlan(res.text, res.warning, res.kind==="pdf" || res.needsManualReview);
       showToast(`已读取「${f.name}」并生成清单`);
     } else {
       const a = $("notice-read-alert");
@@ -936,13 +949,14 @@ function bindEvents() {
     e.target.value = "";
   });
 
+  $("notice-textarea").addEventListener("input",()=>{invalidateShareState("通知正文已改变，请重新提取后再分享"); $("btn-export-ics").disabled=true;if(state.plan){$("overall-verdict-banner").className="alert warn";$("overall-verdict-banner").textContent="通知正文已修改，请重新提取后再核验。";}});
   $("btn-extract-rules").addEventListener("click", () => {
     const txt = $("notice-textarea").value.trim();
     if (!txt) {
       showToast("请先粘贴或导入通知内容");
       return;
     }
-    readNoticeAndBuildPlan(txt);
+    readNoticeAndBuildPlan(txt, "", Boolean(state.plan?.rules.some(r=>r.catalogKey==="manual_pdf_review")));
     showToast(`已提取 ${state.plan.rules.length} 条检查要求`);
   });
 
@@ -953,8 +967,14 @@ function bindEvents() {
   });
 
   // Export .ics calendar
+  $("btn-add-deadline").addEventListener("click",()=>{
+    if(!state.plan||state.sharedMode)return;
+    state.plan.deadlines.push({label:"材料提交截止",isoDate:"",timeStr:"",display:"手动添加日期",needsConfirmation:true,reviewReason:"请根据原通知填写",sourceQuote:""});
+    invalidateShareState();renderAll();
+  });
   $("btn-export-ics").addEventListener("click", () => {
-    if (!state.plan?.deadlines?.length) return;
+    if(!state.sharedMode&&$("notice-textarea").value.trim()!==state.noticeText){showToast("通知正文已改变，请重新提取再导出");return;}
+    if (!state.plan?.deadlines?.some(isExportableDeadline)) {showToast("没有有效且已核实的日期与时刻，不能导出");return;}
     const safeTitle = String(state.plan.title || "材料提交提醒");
     const ics = buildIcsCalendar(safeTitle, state.plan.deadlines);
     triggerDownload(new Blob([ics], { type: "text/calendar;charset=utf-8" }), `${safeTitle.slice(0, 20)}_截止提醒.ics`);
@@ -994,6 +1014,7 @@ function bindEvents() {
 
   // Download ZIP
   $("btn-download-zip").addEventListener("click", async () => {
+    if(!state.sharedMode&&$("notice-textarea").value.trim()!==state.noticeText){showToast("通知正文已改变，须重新提取后打包");return;}
     if (!state.lastEvaluation || state.files.length === 0) return;
     const filesById = new Map(state.files.map((f) => [f.id, f]));
     const zipBytes = await buildPackagedZip({
@@ -1017,7 +1038,15 @@ function bindEvents() {
     if (!btn) return;
     const action = btn.dataset.action;
 
-    if (action === "quote") {
+    if(action === "edit-deadline" || action === "confirm-deadline") {
+      const idx=Number(btn.dataset.deadline),d=state.plan?.deadlines?.[idx];
+      if(!d)return;
+      if(action==="edit-deadline"){d.needsConfirmation=true;d.reviewReason="正在人工核对";invalidateShareState();renderAll();return;}
+      const isoDate=document.querySelector('[data-deadline-date="'+idx+'"]')?.value||"",timeStr=document.querySelector('[data-deadline-time="'+idx+'"]')?.value||"";
+      if(!isExportableDeadline({isoDate,timeStr})){showToast("请填入有效日期与时刻（不可导出不存在的日期）");return;}
+      Object.assign(d,{isoDate,timeStr,display:isoDate+" "+timeStr,needsConfirmation:false,userConfirmed:true,reviewReason:""});
+      invalidateShareState();renderAll();
+    } else if (action === "quote") {
       const rule = state.plan?.rules.find((r) => r.id === btn.dataset.rule);
       if (rule) highlightNoticeQuote(rule.sourceQuote);
     } else if (action === "edit-rule") {
@@ -1100,7 +1129,7 @@ function bindEvents() {
 
   $("btn-apply-supp-to-check").addEventListener("click", () => {
     const merged = `${$("diff-base-input").value.trim()}\n\n${$("diff-supp-input").value.trim()}`;
-    readNoticeAndBuildPlan(merged, "已合并原通知与补充通知提取规则，请核对下方截止时间与新增项。");
+    readNoticeAndBuildPlan(merged, "已合并原通知与补充通知提取规则，请核对下方截止时间与新增项。", true);
     switchTab("check");
     showToast("已带入合并后的检查清单");
   });
@@ -1127,9 +1156,10 @@ function bindEvents() {
       }
     });
   }
+  $("share-ack").addEventListener("change",()=>{const allow=$("share-ack").checked||!state.lastShareMeta?.piiFindings.length;for(const id of ["btn-copy-url","btn-copy-msg","btn-preview-shared"]) $(id).disabled=!allow||!state.lastShareUrl;});
   $("btn-generate-share").addEventListener("click", generateShareLink);
   $("btn-preview-shared").addEventListener("click", () => {
-    if (!state.lastShareUrl) {
+    if (!state.lastShareUrl || (state.lastShareMeta?.piiFindings.length&&!$("share-ack").checked)) {
       showToast("请先生成最新的共享链接");
       return;
     }
@@ -1143,7 +1173,7 @@ function bindEvents() {
     }
   });
   $("btn-copy-url").addEventListener("click", async () => {
-    if (!state.lastShareUrl) {
+    if (!state.lastShareUrl || (state.lastShareMeta?.piiFindings.length&&!$("share-ack").checked)) {
       showToast("当前没有有效链接，请先点击「生成专属共享检查链接」");
       return;
     }
@@ -1151,7 +1181,7 @@ function bindEvents() {
     showToast("已复制专属检查链接");
   });
   $("btn-copy-msg").addEventListener("click", async () => {
-    if (!state.lastShareUrl) {
+    if (!state.lastShareUrl || (state.lastShareMeta?.piiFindings.length&&!$("share-ack").checked)) {
       showToast("当前没有有效话术，请先点击「生成专属共享检查链接」");
       return;
     }
@@ -1184,6 +1214,7 @@ function bindEvents() {
     $("notice-highlight-view").innerHTML = "";
     $("notice-highlight-view").classList.add("hidden");
     $("btn-toggle-highlight").classList.add("hidden");
+    $("rule-editor").querySelectorAll("input,select").forEach(el=>{if(el.type==="checkbox")el.checked=false;else el.value="";});
     $("rule-editor").classList.add("hidden");
     $("diff-base-input").value = "";
     $("diff-supp-input").value = "";

@@ -125,6 +125,21 @@ function makeDemoTextFile(filename, content, mime = "application/octet-stream") 
   return new File([new TextEncoder().encode(content)], filename, { type: mime, lastModified: Date.now() });
 }
 
+function makeDemoPdf(filename, label) {
+  const txt="BT /F1 14 Tf 50 740 Td ("+label.replace(/[()\\]/g," ")+") Tj ET";
+  const objects=[
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    "<< /Length "+txt.length+" >>\nstream\n"+txt+"\nendstream",
+  ];
+  let raw="%PDF-1.4\n";const offsets=[];
+  for(const [i,obj] of objects.entries()){offsets.push(raw.length);raw+=(i+1)+" 0 obj\n"+obj+"\nendobj\n";}
+  const xref=raw.length;
+  raw+="xref\n0 "+(objects.length+1)+"\n0000000000 65535 f \n"+offsets.map(o=>String(o).padStart(10,"0")+" 00000 n \n").join("")+"trailer\n<< /Size "+(objects.length+1)+" /Root 1 0 R >>\nstartxref\n"+xref+"\n%%EOF\n";
+  return makeDemoTextFile(filename,raw,"application/pdf");
+}
 /**
  * Generate real synthetic local File objects for each preset so the user can test
  * real error detection, real image compression, real batch rename, and real ZIP download!
@@ -151,7 +166,7 @@ export async function createDemoFilesForPreset(presetId) {
     );
     return [
       // Wrong naming ("申请表终版2.pdf" -> needs rename to 20230108-林晓雨-国家奖学金申请表.pdf)
-      makeDemoTextFile("申请表终版2.pdf", "%PDF-1.4\n% 样例申请表（仅用于本地功能演示）\n", "application/pdf"),
+      makeDemoPdf("申请表终版2.pdf","Demo scholarship application form"),
       // Valid docx but wrong naming
       makeDemoTextFile("个人事迹草稿.docx", "林晓雨 2026 年度个人事迹样例文档", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
       // Intentionally omit 成绩单 so user immediately sees missing-file red alert!
@@ -165,7 +180,7 @@ export async function createDemoFilesForPreset(presetId) {
     const p2 = await makeDemoJpeg("竖拍采访图.jpg", 800, 1200, "竖屏低宽图（触发尺寸与方向提示）", "#6b2737", "#e08e45", 160 * 1024); // Portrait + width < 1280!
     // Only 2 photos (needs 3-5!) -> triggers count_low!
     return [
-      makeDemoTextFile("寒假社会实践报告_终版.pdf", "%PDF-1.4\n% 实践报告样例\n", "application/pdf"),
+      makeDemoPdf("寒假社会实践报告_终版.pdf","Demo volunteer practice report"),
       makeDemoTextFile("汇总表.xlsx", "样例汇总表", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
       p1,
       p2,
@@ -176,7 +191,7 @@ export async function createDemoFilesForPreset(presetId) {
     return [
       // Wrong format (.docx instead of .pdf!) + wrong filename!
       makeDemoTextFile("我的简历最终版.docx", "周明轩简历样例", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-      makeDemoTextFile("AI作品集.pdf", "%PDF-1.4\n% 作品集样例\n", "application/pdf"),
+      makeDemoPdf("AI作品集.pdf","Demo portfolio"),
     ];
   }
 
