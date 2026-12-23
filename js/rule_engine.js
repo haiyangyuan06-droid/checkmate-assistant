@@ -158,6 +158,8 @@ export function parseAllowedExtensionsWithMeta(line) {
   }
   if (/\bpng\b/.test(low)) exts.add("png");
   if (/\bwebp\b/.test(low)) exts.add("webp");
+  if (/\bmp4\b/.test(low)) exts.add("mp4");
+  if (/\bmov\b/.test(low)) exts.add("mov");
   if (/\b(?:txt|markdown|md)\b/.test(low)) {
     if (/\btxt\b/.test(low)) exts.add("txt");
     if (/\b(?:md|markdown)\b/.test(low)) exts.add("md");
@@ -184,32 +186,22 @@ export function parseAllowedExtensions(line) {
  * Parse quantity requirement like "3-5张", "至少3张", "不少于2份", "1份".
  */
 export function parseCountConstraint(line) {
-  // Range: 3-5张 / 3至5张 / 2~4份
-  const range = line.match(/([1-9]\d?|[一二两三四五六七八九十])\s*[-~～至到]\s*([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|个|页|幅)/);
+  line = String(line).normalize("NFKC");
+  const n = "[0-9]{1,3}|[一二两三四五六七八九十]{1,3}";
+  const unit = "(?:张|份|篇|个|页|幅)";
+  const range = line.match(new RegExp("(" + n + ")\\s*(?:" + unit + ")?\\s*[-–—~～至到]\\s*(" + n + ")\\s*" + unit));
   if (range) {
-    const a = parseChineseOrArabicInt(range[1]);
-    const b = parseChineseOrArabicInt(range[2]);
-    if (a != null && b != null) return { minCount: Math.min(a, b), maxCount: Math.max(a, b) };
+    const lo = parseChineseOrArabicInt(range[1]), hi = parseChineseOrArabicInt(range[2]);
+    if (lo != null && hi != null) return { minCount: lo, maxCount: hi };
   }
-
-  const atLeast = line.match(/(?:至少|不少于|不低于|≥|>=)\s*([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|个|幅)/);
-  if (atLeast) {
-    const n = parseChineseOrArabicInt(atLeast[1]);
-    if (n != null) return { minCount: n, maxCount: null };
-  }
-
-  const atMost = line.match(/(?:不超过|最多|至多|≤|<=)\s*([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|个|幅)/);
-  if (atMost) {
-    const n = parseChineseOrArabicInt(atMost[1]);
-    if (n != null) return { minCount: 1, maxCount: n };
-  }
-
-  const exact = line.match(/([1-9]\d?|[一二两三四五六七八九十])\s*(?:张|份|篇|幅)/);
+  const lower = line.match(new RegExp("(?:至少|不少于|不低于|≥|>=)\\s*(" + n + ")\\s*" + unit));
+  const upper = line.match(new RegExp("(?:不超过|最多|至多|≤|<=)\\s*(" + n + ")\\s*" + unit));
+  if (lower || upper) return { minCount: lower ? parseChineseOrArabicInt(lower[1]) : 1, maxCount: upper ? parseChineseOrArabicInt(upper[1]) : null };
+  const exact = line.match(new RegExp("(" + n + ")\\s*" + unit));
   if (exact) {
-    const n = parseChineseOrArabicInt(exact[1]);
-    if (n != null && n <= 20) return { minCount: n, maxCount: n === 1 ? 1 : null };
+    const v = parseChineseOrArabicInt(exact[1]);
+    if (v != null) return { minCount: v, maxCount: v };
   }
-
   return { minCount: 1, maxCount: null };
 }
 
@@ -232,65 +224,97 @@ export function extractNamingPattern(line) {
 /**
  * Extract deadlines from notice lines into structured objects suitable for diffing & .ics export.
  */
-export function extractDeadlines(lines, defaultYear = new Date().getFullYear()) {
-  const deadlines = [];
-  const seen = new Set();
+// Do not guess a year or a time silently. A plausible candidate is not an exportable deadline.
+export function isExportableDeadline(dl) {
+  if (!dl || dl.needsConfirmation || !/^\d{4}-\d{2}-\d{2}$/.test(dl.isoDate || "") || !/^\d{2}:\d{2}$/.test(dl.timeStr || "")) return false;
+  const [y,m,d]=dl.isoDate.split("-").map(Number), [h,min]=dl.timeStr.split(":").map(Number);
+  return isValidCalendarDate(y,m,d) && h>=0 && h<=23 && min>=0 && min<=59;
+}
 
-  for (const line of lines) {
-    const isDeadlineContext = /(?:截止|截至|之前|前将|前完成|前提交|前发送|前报送|前上传|前交|前填|最晚|答辩|面试|讲座|考试|时间[：:]|[日号]\s*(?:\d{1,2}[:：]\d{2}|[上下中晚]午?\s*\d{1,2}点)?\s*前)/.test(line);
-    if (!isDeadlineContext) continue;
-
-    // Match YYYY年MM月DD日 or YYYY-MM-DD or MM月DD日 with optional HH:mm / 下午5点
-    const fullDateRe = /(?:(20\d{2})\s*[年\-/.]\s*)?(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*[日号]?(?:\s*(?:（[^）]*）|\([^)]*\))?)?(?:\s*(上午|下午|晚上|中午)?\s*(\d{1,2})(?:[:：](\d{2})|\s*点(?:\s*(\d{1,2})\s*分)?)?)?/g;
-    let m;
-    while ((m = fullDateRe.exec(line)) !== null) {
-      const year = m[1] ? parseInt(m[1], 10) : defaultYear;
-      const month = parseInt(m[2], 10);
-      const day = parseInt(m[3], 10);
-      if (month < 1 || month > 12 || day < 1 || day > 31) continue;
-
-      let hour = 17;
-      let minute = 0;
-      let hasExplicitTime = false;
-      if (m[5]) {
-        hasExplicitTime = true;
-        hour = parseInt(m[5], 10);
-        minute = m[6] ? parseInt(m[6], 10) : (m[7] ? parseInt(m[7], 10) : 0);
-        if ((m[4] === "下午" || m[4] === "晚上") && hour < 12) hour += 12;
+export function extractDeadlinesDetailed(rawLines) {
+  const lines=(Array.isArray(rawLines)?rawLines:splitNoticeLines(rawLines)).map(l=>String(l).normalize("NFKC"));
+  const deadlines=[], warnings=[], seen=new Set();
+  const context=/(?:截止|截至|之前|前将|前完成|前提交|前发送|前报送|前上传|前交|前填|最晚|答辩|面试|讲座|考试|(?:申报|报名|提交|报送|申请)\s*(?:时间|日期|期间)|时间\s*[:：]|[日号]\s*(?:\d{1,2}[:：]\d{2}|[上下中晚]午?\s*\d{1,2}点)?\s*前)/;
+  const dateSource="(?<!\\d)(?<!\\d:)(?:(20\\d{2})\\s*(?:年|[-/.])\\s*)?(\\d{1,2})\\s*(?:月|[-/.])\\s*(\\d{1,2})\\s*(?:[日号])?";
+  const timeSource="(?:\\s*(?:\\([^)]*\\))?\\s*(上午|下午|晚上|中午|凌晨)?\\s*(\\d{1,2})(?:\\s*[:：]\\s*(\\d{1,2})|\\s*点(?:\\s*(\\d{1,2})\\s*分)?)?)?";
+  const contextualYears=[...new Set(lines.join("\n").match(/20\d{2}(?=\s*年)/g)||[])].map(Number);
+  const headingYears=[...new Set((lines[0]||"").match(/20\d{2}(?=\s*年)/g)||[])].map(Number);
+  const inferYear=contextualYears.length===1?contextualYears[0]:headingYears.length===1?headingYears[0]:null;
+  const logical=[];
+  for(const l of lines){
+    const prev=logical.at(-1);
+    if(prev && ((/\d$/.test(prev)&&/^\s*[日号]/.test(l)) || (/年$/.test(prev)&&/^\s*\d{1,2}\s*月/.test(l)) || (/月$/.test(prev)&&/^\s*\d{1,2}\s*[日号]/.test(l)) || (context.test(prev)&&!new RegExp(dateSource).test(prev)&&new RegExp(dateSource).test(l)) || (new RegExp(dateSource).test(prev)&&/^\s*(?:\([^)]*\)\s*)?(?:上午|下午|晚上|中午)?\s*\d{1,2}[:：]\d{2}/.test(l)))) logical[logical.length-1]=prev+" "+l;
+    else logical.push(l);
+  }
+  function labelFor(line) {
+    if(/面试/.test(line))return "面试时间";
+    if(/答辩/.test(line))return "答辩时间";
+    if(/考试/.test(line))return "考试时间";
+    if(/讲座/.test(line))return "讲座时间";
+    if(/纸质版/.test(line))return "纸质版材料提交截止";
+    if(/电子版/.test(line))return "电子版材料提交截止";
+    if(/报名/.test(line))return "报名截止";
+    if(/申报/.test(line))return "申报截止";
+    return "材料提交截止";
+  }
+  let tableRows=0;
+  for(const line of logical) {
+    // A date-column heading may be followed by project rows with no repeated
+    // 'deadline' keyword. Preserve each row's source/label as an unconfirmed candidate.
+    if(/(?:附录|表格|项目列表).*(?:截止时间|截止日)|(?:材料|申报|报名)(?:提交)?截止日(?:期)?$/.test(line))tableRows=45;
+    const inTable=tableRows>0;
+    if(tableRows>0)tableRows--;
+    if(!context.test(line)&&!(inTable&&new RegExp(dateSource).test(line)))continue;
+    const matches=[...line.matchAll(new RegExp(dateSource+timeSource,"g"))];
+    if(!matches.length){ if(/截止|截至|申报时间|报名时间|提交时间/.test(line)) warnings.push("未可靠提取日期或时刻，请核对原文："+line);continue;}
+    // Date interval is a submission window: its end is a candidate, not two deadlines.
+    const isRange=matches.length===2&&/^\s*(?:至|到|[-–—~～])\s*$/.test(line.slice(matches[0].index+matches[0][0].length,matches[1].index));
+    const candidates=isRange?[matches[1]]:matches;
+    for(const m of candidates){
+      const explicitYear=m[1]?Number(m[1]):null, inheritedYear=isRange&&matches[0][1]?Number(matches[0][1]):null;
+      const year=explicitYear||inheritedYear||inferYear, month=Number(m[2]),day=Number(m[3]);
+      const h0=m[5];let hasTime=h0!==undefined,hour=hasTime?Number(h0):null,minute=hasTime?Number(m[6]??m[7]??0):null;
+      let displacedTime=false;
+      if(!hasTime&&!isRange&&matches.length===1) {
+        const clocks=[...line.matchAll(/(?<!\d)(\d{1,2})\s*:\s*(\d{2})(?!\d)/g)];
+        if(clocks.length===1){hour=Number(clocks[0][1]);minute=Number(clocks[0][2]);hasTime=true;displacedTime=true;}
       }
-
-      const isoDate = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-      const timeStr = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-      const key = `${isoDate} ${timeStr}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-
-      let label = "材料提交截止";
-      if (/面试/.test(line)) label = "面试时间";
-      else if (/答辩/.test(line)) label = "答辩时间";
-      else if (/考试/.test(line)) label = "考试时间";
-      else if (/讲座/.test(line)) label = "讲座时间";
-      else if (/纸质版/.test(line)) label = "纸质版材料提交截止";
-      else if (/电子版/.test(line)) label = "电子版材料提交截止";
-      else if (/报名/.test(line)) label = "报名截止";
-
-      deadlines.push({
-        label,
-        isoDate,
-        timeStr,
-        hasExplicitTime,
-        display: `${year}年${month}月${day}日 ${hasExplicitTime ? timeStr : "(全天/默认17:00前)"}`,
-        sourceQuote: line,
-      });
+      let hh=hour;
+      if(hasTime&&["下午","晚上"].includes(m[4])&&hh<12)hh+=12;
+      if(hasTime&&m[4]==="凌晨"&&hh===12)hh=0;
+      // Validate Gregorian day even without an explicit year; Feb29 requires year confirmation.
+      if(!isValidCalendarDate(year||2000,month,day)|| (hasTime&&(hh<0||hh>23||minute<0||minute>59))){
+        warnings.push("发现非法日期或时刻，未加入日历："+line);continue;
+      }
+      const isoDate=year?year+"-"+String(month).padStart(2,"0")+"-"+String(day).padStart(2,"0"):"";
+      const timeStr=hasTime?String(hh).padStart(2,"0")+":"+String(minute).padStart(2,"0"):"";
+      const reasons=[];
+      if(!explicitYear) reasons.push(year?"年份由同一通知推断":"年份缺失");
+      if(!hasTime) reasons.push("时刻未明确");
+      if(displacedTime) reasons.push("时刻与日期位置异常，可能是 PDF 排序错乱");
+      if(isRange)reasons.push("申报区间结束日期");
+      if(!isRange&&matches.length>1)reasons.push("同一段含多个日期");
+      if(inTable||/\||\t/.test(line))reasons.push("表格项目截止时间，须核对所属项目");
+      // A reordered PDF year, e.g. 年20229月20日, is demonstrably ambiguous.
+      if(/年\s*20\d{2}\d{1,2}\s*月|\d{5,}\s*月/.test(line))reasons.push("疑似年份与月份错序");
+      const label=inTable?"表格截止时间："+(line.slice(0,m.index).trim().slice(0,28)||"项目归属待核对"):labelFor(line);
+      const key=[label,isoDate||month+"-"+day,timeStr].join("|");
+      if(seen.has(key))continue;seen.add(key);
+      const display=(year?year+"年":"")+month+"月"+day+"日"+(hasTime?" "+timeStr:"（具体时刻待核对）");
+      deadlines.push({label,isoDate,timeStr,month,day,hasExplicitTime:hasTime,needsConfirmation:reasons.length>0,reviewReason:reasons.join("、"),display,sourceQuote:line});
+      if(reasons.length)warnings.push("截止时间待核对（"+reasons.join("、")+"）："+line);
     }
   }
-  return deadlines;
+  return {deadlines,warnings:[...new Set(warnings)]};
 }
+export function extractDeadlines(lines) { return extractDeadlinesDetailed(lines).deadlines; }
+
 
 const DELIVERABLE_CATALOG = [
   { key: "application_form", name: "申请表 / 报名表", match: /(?:申请表|报名表|推荐表|申报表|登记表|评优表)/, defaultFolder: "01_核心表格", keywords: ["申请表", "报名表", "推荐表", "申报表", "登记表", "评优表", "application", "form"] },
   { key: "transcript", name: "成绩单 / 排名证明", match: /(?:成绩单|排名证明|绩点证明|教务系统成绩)/, defaultFolder: "02_证明材料", keywords: ["成绩", "绩点", "排名", "transcript", "gpa"] },
   { key: "photos", name: "活动照片 / 图片材料", match: /(?:照片|实拍图|活动图|现场图|合影|证件照|图片材料)/, defaultFolder: "03_活动照片", keywords: ["照片", "合影", "现场", "活动", "实拍", "photo", "img", "pic", "image"] },
+  { key:"video", name:"视频材料", match:/(?:视频材料|活动视频|实践视频|视频|录像)/, defaultFolder:"04_视频", keywords:["视频","录像","video","mp4","mov"] },
   { key: "report", name: "个人事迹 / 实践报告 / 总结", match: /(?:事迹材料|实践报告|总结报告|调研报告|自荐信|个人陈述|心得体会|论文|作业报告)/, defaultFolder: "01_核心材料", keywords: ["事迹", "报告", "总结", "调研", "自荐", "陈述", "心得", "作业", "report", "essay"] },
   { key: "resume", name: "个人简历", match: /(?:个人简历|中文简历|英文简历|简历)/, defaultFolder: "01_简历", keywords: ["简历", "resume", "cv"] },
   { key: "portfolio", name: "作品集 / 项目附件", match: /(?:作品集|项目展示|demo|作品附件|代码压缩包)/i, defaultFolder: "02_作品与附件", keywords: ["作品集", "作品", "portfolio", "项目", "demo"] },
@@ -301,6 +325,8 @@ const DELIVERABLE_CATALOG = [
 const MANUAL_CHECK_TRIGGERS = [
   { key: "signature", name: "签字与盖章核验", re: /(?:手写签字|本人签字|签字|盖章|公章|院章|辅导员审核|导师签字|班主任签字)/, reason: "是否已手写签字或加盖有效公章，无法通过程序自动识别，必须由你本人核对原件/扫描件。" },
   { key: "paper_copy", name: "纸质版打印与装订", re: /(?:纸质版|纸质材料|A4\s*打印|双面打印|装订|交至.*办公室|现场提交)/i, reason: "纸质版打印质量、装订顺序及线下递交状态无法由本地文件校验代替，请提交前逐项核对。" },
+  { key:"word_count",name:"核实文字字数",re:/(?:\d{2,}\s*字|字数|\d{2,}\s*词)/,reason:"请按原通知核对正文字数。本工具不能可靠自动验证正文长度。" },
+  { key:"video_duration",name:"核实视频时长",re:/(?:视频|录像).*(?:\d+\s*(?:分钟|秒|小时)|时长)/,reason:"请按原通知手动核对视频时长，本工具不自动判断视频时长。" },
   { key: "content_quality", name: "内容真实性与图文对应", re: /(?:文字说明|图文对应|真实反映|原创|严禁抄袭|内容详实|无错别字|清晰可辨|正面免冠)/, reason: "文字内容质量、真实性、清晰度与照片配文是否一一对应，属于主观/语义要求，必须人工目视确认。" },
 ];
 
@@ -338,10 +364,11 @@ export function extractRulesFromNotice(noticeText = "") {
   }
 
   // Infer clean title from first non-bullet line
-  const rawTitle = lines[0].replace(/^[#*\-\d、.\s]+/, "").replace(/^关于/, "").trim();
+  const rawTitle = lines[0].replace(/^[#*\-、.\s]+/, "").replace(/^关于/, "").trim();
   const title = rawTitle.length > 36 ? rawTitle.slice(0, 36) + "…" : (rawTitle || "材料提交自查清单");
 
-  const deadlines = extractDeadlines(lines);
+  const dateResult = extractDeadlinesDetailed(lines);
+  const deadlines = dateResult.deadlines;
   let globalNamingPattern = "";
   let globalMaxSize = null;
   let needZip = false;
@@ -362,6 +389,7 @@ export function extractRulesFromNotice(noticeText = "") {
     }
   }
 
+  const conflictWarnings = [];
   const rules = [];
   const addedKeys = new Set();
   let ruleSeq = 1;
@@ -393,7 +421,7 @@ export function extractRulesFromNotice(noticeText = "") {
         ? exactLabelMatch[1]
         : item.name;
       const dedupKey = `${item.key}:${specificName}`;
-      if (addedKeys.has(item.key) && addedKeys.has(dedupKey)) continue;
+      // Repeated deliverables must be examined; skipping them can hide contradictory requirements.
       // If same broad category already added on an earlier line, merge extra constraints into existing rule instead of duplicating
       const existing = rules.find((r) => r.catalogKey === item.key && r.autoCheckable);
       const extMeta = parseAllowedExtensionsWithMeta(line);
@@ -405,21 +433,32 @@ export function extractRulesFromNotice(noticeText = "") {
       const folderMatch = line.match(/(?:放入|归类至|存放在|建立)[「“"'`]?([\u4e00-\u9fffA-Za-z0-9_\-]{2,16})[」”"'`]?\s*文件夹/);
 
       if (existing) {
-        if (exts.length > 0 && (existing.allowedExts.length === 0 || (existing.inferredExts && extMeta.explicitExts))) {
-          existing.allowedExts = exts;
-          existing.inferredExts = !extMeta.explicitExts;
+        const conflict = (field, a, b) => {
+          const detail = field + "（" + a + " vs " + b + "）";
+          existing.conflicts = [...new Set([...(existing.conflicts || []), detail])];
+          conflictWarnings.push("规则「" + existing.name + "」存在冲突：" + detail + "，须核对原文。");
+        };
+        if (extMeta.explicitExts && existing.allowedExts.length && !existing.inferredExts && exts.length && [...existing.allowedExts].sort().join("/") !== [...exts].sort().join("/")) conflict("文件格式",existing.allowedExts.join("/"),exts.join("/"));
+        if (exts.length && (!existing.allowedExts.length || (existing.inferredExts && extMeta.explicitExts))) { existing.allowedExts = exts;existing.inferredExts = !extMeta.explicitExts; }
+        for (const [key,value,label] of [["maxSizeBytes",maxSizeBytes,"大小上限"],["minSizeBytes",minSizeBytes,"大小下限"],["minWidth",minWidth,"最小宽度"],["minHeight",minHeight,"最小高度"],["maxWidth",maxWidth,"最大宽度"],["maxHeight",maxHeight,"最大高度"],["orientation",orientation,"方向"],["namingPattern",lineNaming,"命名模板"]]) {
+          if(value!=null&&value!=="") {
+            if(existing[key]!=null&&existing[key]!==""&&existing[key]!==value) conflict(label,existing[key],value);
+            else existing[key]=value;
+          }
         }
-        if (maxSizeBytes && !existing.maxSizeBytes) existing.maxSizeBytes = maxSizeBytes;
-        if (minSizeBytes && !existing.minSizeBytes) existing.minSizeBytes = minSizeBytes;
-        if (minWidth && !existing.minWidth) existing.minWidth = minWidth;
-        if (minHeight && !existing.minHeight) existing.minHeight = minHeight;
-        if (maxWidth && !existing.maxWidth) existing.maxWidth = maxWidth;
-        if (maxHeight && !existing.maxHeight) existing.maxHeight = maxHeight;
-        if (orientation && !existing.orientation) existing.orientation = orientation;
-        if (minCount > existing.minCount) existing.minCount = minCount;
-        if (maxCount && !existing.maxCount) existing.maxCount = maxCount;
-        if (lineNaming && !existing.namingPattern) existing.namingPattern = lineNaming;
-        if (folderMatch) existing.folder = folderMatch[1];
+        const explicitOptional=/(?:如有|可选|非必需|自愿提交|获奖者提供)/.test(line);
+        const explicitRequired=/(?:必须提交|必交|必需材料|须提交)/.test(line);
+        if(explicitOptional&&existing.required)conflict("是否必交","必需","可选");
+        if(explicitRequired&&!existing.required)conflict("是否必交","可选","必需");
+        const explicitCount=/(?:\d+|[一二两三四五六七八九十]+)\s*(?:张|份|篇|个|幅)/.test(line);
+        if(explicitCount) {
+          if(existing.countExplicit&&(existing.minCount!==minCount||existing.maxCount!==maxCount)) conflict("数量",existing.minCount+"–"+(existing.maxCount??"不限"),minCount+"–"+(maxCount??"不限"));
+          else {existing.minCount=minCount;existing.maxCount=maxCount;existing.countExplicit=true;}
+        }
+        if(folderMatch) {
+          if(existing.folder&&existing.folder!==folderMatch[1]) conflict("文件夹",existing.folder,folderMatch[1]);
+          else existing.folder=folderMatch[1];
+        }
         if (!existing.sourceQuote.includes(line)) {
           existing.sourceQuote = `${existing.sourceQuote}\n${line}`;
         }
@@ -437,6 +476,7 @@ export function extractRulesFromNotice(noticeText = "") {
         required: !optional,
         minCount,
         maxCount,
+        countExplicit: /(?:\d+|[一二两三四五六七八九十]+)\s*(?:张|份|篇|个|幅)/.test(line),
         allowedExts: exts,
         inferredExts: !extMeta.explicitExts,
         maxSizeBytes: maxSizeBytes || null,
@@ -498,7 +538,12 @@ export function extractRulesFromNotice(noticeText = "") {
     }
   }
 
-  const warnings = [];
+  const warnings = [...dateResult.warnings, ...new Set(conflictWarnings)];
+  for (const rule of rules) {
+    for(const [min,max,label] of [["minCount","maxCount","数量"],["minSizeBytes","maxSizeBytes","大小"],["minWidth","maxWidth","宽度"],["minHeight","maxHeight","高度"]]) {
+      if(rule[min]!=null&&rule[max]!=null&&rule[min]>rule[max]) { rule.conflicts=[...(rule.conflicts||[]),label+"范围冲突"];warnings.push(rule.name+"："+label+"范围冲突，须核实原文"); }
+    }
+  }
   if (rules.filter((r) => r.autoCheckable).length === 0) {
     warnings.push("未能从通知中自动识别出具体材料条目，你可以点击下方「+ 手动添加规则」补充要求。");
   }
@@ -527,8 +572,8 @@ export function compareNotices(baseText = "", suppText = "") {
   const changes = [];
 
   // 1. Deadline comparison
-  const baseDl = basePlan.deadlines[0] || null;
-  const suppDl = suppPlan.deadlines[0] || null;
+  const baseDl = basePlan.deadlines.find(d=>d.isoDate&&d.timeStr) || null;
+  const suppDl = suppPlan.deadlines.find(d=>d.isoDate&&d.timeStr) || null;
   if (baseDl && suppDl && (baseDl.isoDate !== suppDl.isoDate || baseDl.timeStr !== suppDl.timeStr)) {
     const t1 = new Date(`${baseDl.isoDate}T${baseDl.timeStr}:00`).getTime();
     const t2 = new Date(`${suppDl.isoDate}T${suppDl.timeStr}:00`).getTime();
@@ -547,7 +592,7 @@ export function compareNotices(baseText = "", suppText = "") {
       after: suppDl.display,
       baseQuote: baseDl.sourceQuote,
       suppQuote: suppDl.sourceQuote,
-      needsVerification: !explicitOverride,
+      needsVerification: !explicitOverride || baseDl.needsConfirmation || suppDl.needsConfirmation,
       advice: explicitOverride
         ? "补充通知已写明调整后的时间，建议以最新截止时间为准并同步更新手机日历。"
         : "两份通知截止时间不一致且未明确写明谁优先，请立刻向辅导员或负责人核实（保险起见先按更早时间准备）。",
@@ -870,8 +915,8 @@ export function buildIcsCalendar(title, deadlines) {
   const dtstamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
 
   const events = (Array.isArray(deadlines) ? deadlines : []).flatMap((dl, idx) => {
-    if (!dl || typeof dl.isoDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dl.isoDate)) return [];
-    const rawTime = typeof dl.timeStr === "string" && /^\d{2}:\d{2}$/.test(dl.timeStr) ? dl.timeStr : "17:00";
+    if (!isExportableDeadline(dl)) return [];
+    const rawTime = dl.timeStr;
     const [y, m, d] = dl.isoDate.split("-").map(Number);
     const [hh, mm] = rawTime.split(":").map(Number);
     if (!isValidCalendarDate(y, m, d) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return [];
@@ -977,26 +1022,30 @@ const SHARE_PII_PATTERNS = [
   { label: "疑似手机号", re: /(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)/ },
   { label: "疑似邮箱地址", re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
   { label: "疑似身份证号", re: /(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/ },
+  { label: "疑似姓名/联系人", re: /(?:姓名|联系人)\s*[:：]\s*[\u4e00-\u9fff]{2,6}(?=$|[\s，,；;。])/ },
   { label: "疑似学号/编号", re: /(?:学号|工号|编号)\s*[:：]?\s*[A-Za-z0-9]{4,}|(?<!\d)\d{8,12}(?!\d)/ },
 ];
 
+// Inspect exactly the serialized values, not the private profile or unselected source text.
+// Every new free-text field is automatically covered by this walk; values never appear in warning labels.
+const SHARE_FIELD_NAMES={t:"清单标题",m:"全局命名模板",nm:"规则名称",hr:"人工核实说明",np:"命名模板",fd:"文件夹",sq:"原文摘录",kw:"匹配关键词",ck:"规则类型",ex:"允许格式",or:"图片方向",l:"截止时间标签",dp:"截止时间显示",q:"截止时间原文",i:"截止日期",tm:"截止时刻",rr:"待确认原因"};
 export function detectSharePii(payloadObj) {
-  const findings = [];
-  const check = (fieldLabel, value) => {
-    const s = String(value || "");
-    if (!s) return;
-    for (const p of SHARE_PII_PATTERNS) {
-      if (p.re.test(s)) findings.push(`${fieldLabel}包含${p.label}`);
-    }
-  };
-  check("清单标题", payloadObj.t);
-  if (payloadObj.m) check("全局命名模板", payloadObj.m);
-  for (const r of payloadObj.r || []) {
-    check(`规则「${r.nm}」名称`, r.nm);
-    if (r.np) check(`规则「${r.nm}」命名模板`, r.np);
-    if (r.sq) check(`规则「${r.nm}」原文摘录`, r.sq);
+  const findings=[];
+  function walk(value,path=[]){
+    if(typeof value==="string"){
+      const key=path.findLast(x=>typeof x==="string");
+      const field=(path[0]==="d"?"截止时间 · ":"")+(SHARE_FIELD_NAMES[key]||path.join("."));
+      const normalized=value.normalize("NFKC");
+      for(const p of SHARE_PII_PATTERNS)if(p.re.test(normalized))findings.push(field+"包含"+p.label);
+    } else if(Array.isArray(value))value.forEach((x,i)=>walk(x,[...path,i]));
+    else if(value&&typeof value==="object")for(const [k,v] of Object.entries(value))walk(v,[...path,k]);
   }
-  return Array.from(new Set(findings));
+  walk(payloadObj);
+  return [...new Set(findings)];
+}
+export function formatSharePlaintextPreview(payloadObj) {
+  // Complete final serialization, including numerical constraints and *every* free-text field.
+  return "字段说明：t=标题，r=规则，d=截止时间，hr=人工核实说明，fd=文件夹，kw=匹配关键词，sq=原文摘录。以下为实际链接内所有 JSON 字段（请核对，链接不是加密）：\n"+JSON.stringify(payloadObj,null,2);
 }
 
 export const SHARE_MAX_RULES = 20;
@@ -1012,20 +1061,22 @@ export function encodeSharePayloadWithMeta(plan, opts = {}) {
   const truncatedRules = Math.max(0, allRules.length - SHARE_MAX_RULES);
   const truncatedDeadlines = Math.max(0, allDeadlines.length - SHARE_MAX_DEADLINES);
 
-  const manualReasonKeys = new Set(MANUAL_CHECK_TRIGGERS.map((m) => `manual_${m.key}`));
+  const truncatedFields=[];
+  const bounded=(value,limit,label)=>{const str=String(value??"");if(str.length>limit)truncatedFields.push(label);return str.slice(0,limit)};
+  const manualReasons = new Map(MANUAL_CHECK_TRIGGERS.map((m) => [`manual_${m.key}`,m.reason]));
   const compactRules = allRules.slice(0, SHARE_MAX_RULES).map((r) => {
-    const obj = { nm: String(r.name || "").slice(0, 40) };
-    if (r.catalogKey) obj.ck = r.catalogKey;
+    const obj = { nm: bounded(r.name,40,"规则名称") };
+    if (r.catalogKey) obj.ck = String(r.catalogKey).slice(0,40);
     if (!r.required) obj.rq = 0;
     if (!r.autoCheckable) {
       obj.ac = 0;
-      if (r.humanCheckReason && !manualReasonKeys.has(r.catalogKey)) {
-        obj.hr = r.humanCheckReason.slice(0, 60);
+      if (r.humanCheckReason && r.humanCheckReason !== manualReasons.get(r.catalogKey)) {
+        obj.hr = bounded(r.humanCheckReason,120,"人工核实说明");
       }
     } else {
       if (r.minCount !== undefined && r.minCount !== 1) obj.mn = r.minCount;
       if (r.maxCount != null) obj.mx = r.maxCount;
-      if (r.allowedExts?.length) obj.ex = r.allowedExts.slice(0, 6);
+      if (r.allowedExts?.length) {if(r.allowedExts.length>6)truncatedFields.push("允许格式");obj.ex=r.allowedExts.slice(0,6);}
       if (r.maxSizeBytes != null) obj.ms = r.maxSizeBytes;
       if (r.minSizeBytes != null) obj.mns = r.minSizeBytes;
       if (r.minWidth != null) obj.mw = r.minWidth;
@@ -1033,11 +1084,12 @@ export function encodeSharePayloadWithMeta(plan, opts = {}) {
       if (r.maxWidth != null) obj.xw = r.maxWidth;
       if (r.maxHeight != null) obj.xh = r.maxHeight;
       if (r.orientation) obj.or = r.orientation;
-      if (r.namingPattern) obj.np = r.namingPattern;
-      if (r.folder) obj.fd = r.folder;
+      if (r.namingPattern) obj.np = bounded(r.namingPattern,60,"命名模板");
+      if (r.folder) obj.fd = bounded(r.folder,32,"文件夹");
       const inCatalog = DELIVERABLE_CATALOG.some((c) => c.key === r.catalogKey);
-      if (!inCatalog && r.keywords?.length) obj.kw = r.keywords.slice(0, 6);
+      if (!inCatalog && r.keywords?.length) obj.kw = r.keywords.slice(0, 6).map(k=>bounded(k,24,"匹配关键词"));
     }
+    if (r.conflicts?.length) obj.cf = r.conflicts.map(x=>String(x).slice(0,120)).slice(0,10);
     if (includeQuotes && r.sourceQuote) obj.sq = String(r.sourceQuote).split("\n")[0].slice(0, 55);
     return obj;
   });
@@ -1051,10 +1103,12 @@ export function encodeSharePayloadWithMeta(plan, opts = {}) {
   if (plan.needZip) payloadObj.z = 1;
   if (allDeadlines.length) {
     payloadObj.d = allDeadlines.slice(0, SHARE_MAX_DEADLINES).map((d) => ({
-      l: d.label,
-      i: d.isoDate,
-      tm: d.timeStr,
-      dp: d.display,
+      l: String(d.label||"材料提交截止").slice(0,24),
+      i: String(d.isoDate||"").slice(0,10),
+      tm: String(d.timeStr||"").slice(0,5),
+      dp: String(d.display||"").slice(0,40),
+      ...(d.needsConfirmation ? {pc:1,rr:d.reviewReason||"截止时间待确认"} : {}),
+      ...(includeQuotes && d.sourceQuote ? {q:String(d.sourceQuote).slice(0,80)} : {}),
     }));
   }
 
@@ -1064,6 +1118,7 @@ export function encodeSharePayloadWithMeta(plan, opts = {}) {
     payloadObj,
     truncatedRules,
     truncatedDeadlines,
+    truncatedFields:[...new Set(truncatedFields)],
     piiFindings: detectSharePii(payloadObj),
   };
 }
@@ -1087,21 +1142,25 @@ export function decodeSharePayload(encoded) {
   const truncatedRules = Math.max(0, raw.r.length - 30);
   const truncatedDeadlines = Array.isArray(raw.d) ? Math.max(0, raw.d.length - 5) : 0;
 
+  const decodeWarnings=[];
   const deadlines = Array.isArray(raw.d)
     ? raw.d.slice(0, 5).map((d) => {
         if (!d || typeof d !== "object" || Array.isArray(d)) return null;
-        const isoDate = safeStr(d.i, 10, "");
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
-        const [dy, dm, dd] = isoDate.split("-").map(Number);
-        if (!isValidCalendarDate(dy, dm, dd)) return null;
-        const timeStrRaw = safeStr(d.tm, 5, "17:00");
-        const timeStr = /^\d{2}:\d{2}$/.test(timeStrRaw) ? timeStrRaw : "17:00";
+        const isoDate=typeof d.i==="string"&&d.i.length===10?d.i:"";
+        const timeStr=typeof d.tm==="string"&&d.tm.length===5?d.tm:"";
+        const pending=parseStrictBool(d.pc,false);
+        const [dy,dm,dd]=isoDate.split("-").map(Number);
+        const validDate=/^\d{4}-\d{2}-\d{2}$/.test(isoDate)&&isValidCalendarDate(dy,dm,dd);
+        const validTime=/^\d{2}:\d{2}$/.test(timeStr)&&Number(timeStr.slice(0,2))<=23&&Number(timeStr.slice(3))<=59;
+        if(!validDate&&isoDate!=="" || !validTime&&timeStr!=="") {decodeWarnings.push("共享清单含非法截止时间，未采用");return null;}
+        if(!validDate&&!pending){decodeWarnings.push("共享清单日期缺失，未采用");return null;}
         return {
-          label: sanitizeIcsInline(safeStr(d.l, 24, "材料提交截止")) || "材料提交截止",
-          isoDate,
-          timeStr,
-          display: safeStr(d.dp, 40, `${isoDate} ${timeStr}`),
-          sourceQuote: safeStr(d.q, 80, ""),
+          label:sanitizeIcsInline(safeStr(d.l,24,"材料提交截止"))||"材料提交截止",
+          isoDate:validDate?isoDate:"",timeStr:validTime?timeStr:"",
+          needsConfirmation:pending||!validDate||!validTime,
+          reviewReason:safeStr(d.rr,120,"")||(!validDate||!validTime?"日期或时间未明确":""),
+          display:validDate?isoDate+(validTime?" "+timeStr:"（时刻待核对）"):"日期待核对",
+          sourceQuote:safeStr(d.q,80,""),
         };
       }).filter(Boolean)
     : [];
@@ -1121,6 +1180,17 @@ export function decodeSharePayload(encoded) {
     let bump = 1;
     while (usedIds.has(id)) id = `sr_${idx + 1}_${bump++}`;
     usedIds.add(id);
+
+    const malformed=[];
+    const limits={mn:[0,100],mx:[1,100],ms:[1,2147483648],mns:[1,2147483648],mw:[1,20000],mh:[1,20000],xw:[1,20000],xh:[1,20000]};
+    for(const [k,[lo,hi]] of Object.entries(limits)) if(r[k]!==undefined&&(!Number.isInteger(r[k])||r[k]<lo||r[k]>hi)) malformed.push(k);
+    if(r.ex!==undefined&&(!Array.isArray(r.ex)||r.ex.length>8||r.ex.some(x=>typeof x!=="string"||!(/^[a-z0-9]{1,10}$/i.test(x))))) malformed.push("ex");
+    if(r.or!==undefined&&!["landscape","portrait"].includes(r.or)) malformed.push("or");
+    if(r.kw!==undefined&&(!Array.isArray(r.kw)||r.kw.length>8||r.kw.some(x=>typeof x!=="string"))) malformed.push("kw");
+    for(const [k,max] of [["nm",40],["hr",120],["ck",40],["np",60],["fd",32],["sq",120]]) if(r[k]!==undefined&&(typeof r[k]!=="string"||r[k].length>max)) malformed.push(k);
+    if(r.cf!==undefined&&(!Array.isArray(r.cf)||r.cf.length>10||r.cf.some(x=>typeof x!=="string"))) malformed.push("cf");
+    if(malformed.length) decodeWarnings.push("共享规则字段或约束无效，已阻止自动放行（"+malformed.join(",")+"）");
+    const conflicts=[...(Array.isArray(r.cf)?r.cf.filter(x=>typeof x==="string").slice(0,10).map(x=>safeStr(x,120,"")):[]),...(malformed.length?["共享规则字段不规范，请重新获取或核对公开清单"]:[])];
 
     const allowedExts = Array.isArray(r.ex)
       ? r.ex
@@ -1159,6 +1229,7 @@ export function decodeSharePayload(encoded) {
 
     return {
       id,
+      conflicts,
       catalogKey: ck,
       name,
       required,
@@ -1189,6 +1260,7 @@ export function decodeSharePayload(encoded) {
     deadlines,
     rules,
     warnings: [
+      ...decodeWarnings,
       ...(truncatedRules > 0 ? [`原链接超过上限，仅加载了前 30 条规则（省略 ${truncatedRules} 条）。`] : []),
       ...(truncatedDeadlines > 0 ? [`原链接超过上限，仅加载了前 5 个截止时间（省略 ${truncatedDeadlines} 个）。`] : []),
     ],

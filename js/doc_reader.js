@@ -181,7 +181,20 @@ export async function inspectLocalFile(file) {
     }
   }
 
+  let invalidFormat=false;
+  if(ext==="pdf") {
+    const head=textDecoder.decode(await file.slice(0,1024).arrayBuffer());
+    const tail=textDecoder.decode(await file.slice(Math.max(0,file.size-65536)).arrayBuffer());
+    const xrefs=[...tail.matchAll(/startxref\s+(\d+)\s*%%EOF/g)];
+    const pos=xrefs.length?Number(xrefs.at(-1)[1]):-1;
+    invalidFormat=!/^%PDF-\d\.\d/.test(head)||!(/%%EOF\s*$/.test(tail)&&Number.isSafeInteger(pos)&&pos>=0&&pos<file.size);
+    if(!invalidFormat){
+      const section=textDecoder.decode(await file.slice(pos,Math.min(file.size,pos+2048)).arrayBuffer()).trimStart();
+      invalidFormat=!(section.startsWith("xref")||(/^\d+\s+\d+\s+obj\b/.test(section)&&/\/Type\s*\/XRef\b/.test(section)));
+    }
+  }
   return {
+    invalidFormat,
     id: `f_${Math.random().toString(36).slice(2, 10)}`,
     file,
     originalName: file.name,

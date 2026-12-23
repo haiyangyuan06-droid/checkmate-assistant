@@ -97,6 +97,7 @@
         <!-- Deadlines + Calendar Export -->
         <div id="deadline-strip" class="deadline-box hidden">
           <div id="deadline-list"></div>
+          <button id="btn-add-deadline" class="btn btn-sm" type="button">＋手动核对/添加日期</button>
           <button id="btn-export-ics" class="btn btn-sm" type="button">📅 导出到手机日历 (.ics)</button>
         </div>
       </section>
@@ -171,7 +172,7 @@
             </div>
             <div>
               <label class="field-label" for="ed-human-reason">人工核实说明（勾选下方时生效）</label>
-              <input id="ed-human-reason" type="text" placeholder="如：须核对原件签字与公章" />
+              <input id="ed-human-reason" type="text" maxlength="120" placeholder="如：须核对原件签字与公章" />
             </div>
           </div>
           <label class="check-toggle" style="margin-top:6px;">
@@ -183,6 +184,7 @@
             <span>属于无法由程序自动验证的事项（如手写签字、盖章、内容核对，标记为「需人工核实」）</span>
           </label>
           <div class="btn-row">
+            <label id="ed-resolve-conflict-row" class="check-toggle hidden"><input id="ed-resolve-conflict" type="checkbox" />我已对照原文或向负责人确认，当前编辑的全部约束解决了冲突</label>
             <button id="btn-save-rule" class="btn btn-primary btn-sm" type="button">保存这条规则</button>
             <button id="btn-cancel-rule" class="btn btn-sm" type="button">取消</button>
           </div>
@@ -338,8 +340,8 @@
             活动标题、截止时间、已确认的材料规则与命名模板
           </div>
           <div class="fence-box fence-lock">
-            <strong>🔒 绝不包含任何个人隐私</strong><br />
-            你的姓名/学号、上传的个人文件、检查结果均不会进入链接
+            <strong>🔒 不会自动加入个人材料或资料表单</strong><br />
+            个人表单、上传文件、检查结果不会自动进入链接，但规则字段中的文字可能含个人信息
           </div>
         </div>
 
@@ -357,12 +359,14 @@
           </label>
           <div id="share-truncation-warning" class="alert warn hidden" style="margin-bottom:8px;"></div>
           <div id="share-pii-warning" class="alert warn hidden" style="margin-bottom:8px;"></div>
+          <label id="share-ack-row" class="check-toggle hidden"><input id="share-ack" type="checkbox">我已核对实际明文内容，确认可公开分享（已发送链接无法撤销）</label>
           <div class="btn-row">
             <button id="btn-generate-share" class="btn btn-primary" type="button">🔗 生成专属共享检查链接</button>
             <button id="btn-preview-shared" class="btn btn-sm hidden" type="button">预览同学打开后的界面</button>
           </div>
 
-          <div id="share-output" class="hidden">
+          <p class="alert warn">链接内明文采用编码（非加密），已复制或发给他人的链接无法远程撤销。清空和修改仅会使本页面旧链接失效；分享前请仔细核对全部字段。</p>
+        <div id="share-output" class="hidden">
             <div class="share-box">
               <div style="font-weight:700; margin-bottom:4px;">📋 即将分享出去的明文内容预览（请核对无姓名、学号、电话）：</div>
               <pre id="share-plaintext-preview" class="hidden" style="margin:0; white-space:pre-wrap; font-family:inherit; font-size:12.5px; color:var(--ink-secondary);"></pre>

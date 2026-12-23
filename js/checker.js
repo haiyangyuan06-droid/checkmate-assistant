@@ -169,7 +169,7 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
   // 1. Assign each uploaded file to best-matching rule (respecting explicit user override if set)
   for (const f of files) {
     const forcedRuleId = ownProp(manualAssignments, f.id);
-    if (forcedRuleId && assignedMap.has(forcedRuleId)) {
+    if (forcedRuleId && autoRules.some(r=>r.id===forcedRuleId)) {
       assignedMap.get(forcedRuleId).push(f);
       continue;
     }
@@ -208,26 +208,27 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
 
   for (const rule of rules) {
     // Non-auto-checkable manual rule: NEVER falsely pass!
+    const conflictIssues=(rule.conflicts||[]).map(x=>({type:"conflicting_requirements",severity:"error",message:"规则约束冲突："+x+"，须由负责人核对并修正后重新生成。"}));
     if (!rule.autoCheckable) {
       const rawManual = ownProp(manualChecks, rule.id);
-      const checkedByUser = rawManual === true || (
+      const checkedByUser = conflictIssues.length===0 && (rawManual === true || (
         Boolean(rawManual) &&
         typeof rawManual === "object" &&
         rawManual.checked === true &&
         rawManual.sig === computeManualRuleSignature(rule)
-      );
+      ));
       results.push({
         rule,
-        status: checkedByUser ? "manual_confirmed" : "manual_pending",
+        status: conflictIssues.length ? "fail" : checkedByUser ? "manual_confirmed" : "manual_pending",
         matchedFiles: [],
-        issues: checkedByUser ? [] : [{ type: "manual", severity: "warn", message: rule.humanCheckReason }],
+        issues: conflictIssues.length ? conflictIssues : checkedByUser ? [] : [{ type: "manual", severity: "warn", message: rule.humanCheckReason }],
         fixActions: [],
       });
       continue;
     }
 
     const matched = assignedMap.get(rule.id) || [];
-    const issues = [];
+    const issues = [...conflictIssues];
     const fixActions = [];
 
     // Count check
@@ -265,6 +266,7 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
       const effExt = getExtension(effFile?.name || f.originalName) || f.ext;
       const isImg = f.isImage ?? isImageFileName(f.originalName, f.mime);
 
+      if(f.invalidFormat&&!f.fixedFile)issues.push({type:"invalid_file",severity:"error",fileId:f.id,message:"「"+f.originalName+"」文件头/结尾不符合 PDF 基本格式，请换有效文件（不代表能校验正文真实性）"});
       // Extension check
       if (rule.allowedExts.length > 0 && !rule.allowedExts.includes(effExt)) {
         const isHeic = f.isHeic || effExt === "heic" || effExt === "heif";

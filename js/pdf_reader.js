@@ -1,5 +1,5 @@
 /**
- * Zero-dependency, pure-local, font-aware PDF text extractor (Checkmate Assistant v1.0.2).
+ * Zero-dependency, pure-local, font-aware PDF text extractor (Checkmate Assistant v1.0.3).
  *
  * Key capabilities:
  * - Lazy indirect-object indexing (handles PDFs with thousands of Type3 glyph streams quickly).
@@ -1223,11 +1223,12 @@ export async function extractPdfTextFromBytes(bytes) {
 
     const stats = { totalGlyphs: 0, mappedGlyphs: 0 };
     const pageTexts = [];
+    let unreadablePages=0;
 
     if (pages.length > 0) {
       for (const pg of pages) {
         const contentsVal = getDictValue(pg.node.dictText, "Contents");
-        if (!contentsVal) continue;
+        if (!contentsVal) {unreadablePages++;continue;}
         const singleRef = parseRefNum(contentsVal);
         const contentRefs = singleRef !== null ? [singleRef] : parseRefList(contentsVal);
         const streamParts = [];
@@ -1235,12 +1236,12 @@ export async function extractPdfTextFromBytes(bytes) {
           const cb = await readObjectStreamBytes(cRef);
           if (cb) streamParts.push(latin1Decoder.decode(cb));
         }
-        if (streamParts.length === 0) continue;
+        if (streamParts.length === 0) {unreadablePages++;continue;}
 
         const runs = [];
         await interpretContentStream(streamParts.join("\n"), pg.res, [1, 0, 0, 1, 0, 0], runs, stats, 0);
         const pageStr = assembleLinesFromRuns(runs);
-        if (pageStr) pageTexts.push(pageStr);
+        if (pageStr) pageTexts.push(pageStr);else unreadablePages++;
       }
     } else {
       // Fallback for minimal synthetic PDFs without Catalog/Page dictionary (e.g. unit test fixtures)
@@ -1498,6 +1499,7 @@ export async function extractPdfTextFromBytes(bytes) {
       unmappedRatio: Number(unmappedRatio.toFixed(4)),
       garbledRatio: Number(garbledRatio.toFixed(4)),
       pageCount: pages.length,
+      unreadablePages,
       truncated,
     };
 
@@ -1513,7 +1515,7 @@ export async function extractPdfTextFromBytes(bytes) {
       };
     }
 
-    if (truncated || unmappedRatio > 0.06 || garbledRatio > 0.05) {
+    if (unreadablePages>0 || truncated || unmappedRatio > 0.06 || garbledRatio > 0.05) {
       return {
         ok: true,
         scannedOrUnsupported: false,
@@ -1521,18 +1523,18 @@ export async function extractPdfTextFromBytes(bytes) {
         needsManualReview: true,
         text: merged,
         quality,
-        warning: "⚠️ 已提取 PDF 文字，但检测到部分特殊字形或版式可能不完整（如未映射字符或页数超限），请务必对照原 PDF 人工核对截止时间与材料要求。",
+        warning: "⚠️ 已提取 PDF 文字，但检测到部分特殊字形或版式可能不完整（如未映射字符、空白/扫描页或页数超限），请务必对照原 PDF 人工核对截止时间与材料要求。",
       };
     }
 
     return {
       ok: true,
       scannedOrUnsupported: false,
-      lowConfidence: false,
-      needsManualReview: false,
+      lowConfidence: false, // glyph mapping appears reliable, not semantic correctness
+      needsManualReview: true,
       text: merged,
       quality,
-      warning: "已按字体映射从文字型 PDF 本地提取正文，请快速核对下方规则是否与原文件一致。",
+      warning: "已按字体映射从文字型 PDF 本地提取文字；映射成功并不保证阅读顺序、表格或日期完整，请对照所有原页核实。",
     };
   } catch (err) {
     if (err?.message === "PDF_BOMB_LIMIT" || err?.message === "PDF_BOMB_TOTAL_LIMIT" || String(err?.message || "").includes("超出安全上限")) {
