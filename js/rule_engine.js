@@ -111,8 +111,19 @@ export function parseImageConstraints(line) {
     if (minH) minHeight = parseInt(minH[1], 10);
   }
 
-  if (/(?:横屏|横版|横构图|横向(?:拍摄|照片|构图)?)/.test(line)) orientation = "landscape";
-  else if (/(?:竖屏|竖版|竖构图|纵向(?:拍摄|照片|构图)?)/.test(line)) orientation = "portrait";
+  // Check "横竖版均可" / "横版或竖版均可" / "方向不限" first
+  const eitherWay = /(?:横版|横屏|横构图|横向)\s*(?:或|或者|与|和|\/|、)?\s*(?:竖版|竖屏|竖构图|纵向)\s*(?:均可|皆可|都可|不限|任意|都可以|都行)|(?:横竖|竖横)(?:版|屏|构图)?\s*(?:均可|皆可|都可|不限|任意|都可以|都行)|(?:方向|构图|横竖)(?:不限|均可|任意)/.test(line);
+  if (eitherWay) {
+    orientation = null;
+  } else {
+    // Remove negated orientation clauses (e.g. "不要横版，请提交竖版", "请勿横屏拍摄") before matching positive requirements
+    const cleaned = line.replace(/(?:请勿|切勿|不要|不得|禁止|严禁|不可|不能|勿用|无需|不需要|非|不是)\s*(?:使用|采用|提交|上传|拍摄)?\s*(?:横屏|横版|横构图|横向(?:拍摄|照片|构图)?|竖屏|竖版|竖构图|纵向(?:拍摄|照片|构图)?)/g, " ");
+    const wantsLandscape = /(?:横屏|横版|横构图|横向(?:拍摄|照片|构图)?)/.test(cleaned);
+    const wantsPortrait = /(?:竖屏|竖版|竖构图|纵向(?:拍摄|照片|构图)?)/.test(cleaned);
+    if (wantsLandscape && wantsPortrait) orientation = null;
+    else if (wantsLandscape) orientation = "landscape";
+    else if (wantsPortrait) orientation = "portrait";
+  }
 
   return { minWidth, minHeight, maxWidth, maxHeight, orientation };
 }
@@ -293,6 +304,22 @@ const MANUAL_CHECK_TRIGGERS = [
   { key: "content_quality", name: "内容真实性与图文对应", re: /(?:文字说明|图文对应|真实反映|原创|严禁抄袭|内容详实|无错别字|清晰可辨|正面免冠)/, reason: "文字内容质量、真实性、清晰度与照片配文是否一一对应，属于主观/语义要求，必须人工目视确认。" },
 ];
 
+const NEGATION_PREFIX_RE = /(?:无需|无须|不需要|不用|不必|免去|免除|不收|不交|勿交|取消|暂不(?:需要|提交)|非必需|非强制)\s*$/;
+
+/** True only if pattern has at least one match in text NOT preceded by a negation phrase. */
+function hasAffirmativeMatch(text, re) {
+  const flags = re.flags.includes("g") ? re.flags : re.flags + "g";
+  const gRe = new RegExp(re.source, flags);
+  let m;
+  while ((m = gRe.exec(text)) !== null) {
+    const before = text.slice(Math.max(0, m.index - 12), m.index);
+    // Split at clause punctuation inside the lookbehind window so "无需签字，须交纸质版" still catches 纸质版!
+    const clauseBefore = before.split(/[，,。；;！!]/).pop() || "";
+    if (!NEGATION_PREFIX_RE.test(clauseBefore)) return true;
+  }
+  return false;
+}
+
 /**
  * Extract structured, source-traceable check rules from raw notice text.
  */
@@ -327,7 +354,7 @@ export function extractRulesFromNotice(noticeText = "") {
       if (p && !/(?:照片|图片|附件\d)/.test(p)) globalNamingPattern = p;
     }
     if (/(?:打包|压缩包|zip|rar)/i.test(line)) needZip = true;
-    if (/(?:纸质版|纸质材料|A4打印|交至.*室)/i.test(line)) hasPaper = true;
+    if (hasAffirmativeMatch(line, /(?:纸质版|纸质材料|A4打印|交至.*室)/i)) hasPaper = true;
     if (/(?:电子版|发送至|邮箱|系统上传|线上提交|网盘|压缩包|PDF|Word)/i.test(line)) hasElectronic = true;
     if (/(?:总大小|压缩包.*不超过|单文件.*不超过|所有文件.*不超过)/.test(line)) {
       const s = parseSizeConstraints(line);
@@ -351,7 +378,7 @@ export function extractRulesFromNotice(noticeText = "") {
     const isNumberedOrClause = /^(?:\d+|[一二三四五六七八九十]+)[.、)）\s]/.test(line) && /或|\/|以及|及/.test(line);
     const itemsToProcess = (matchedCatalogItems.length > 1 && isNumberedOrClause)
       ? [
-          matchedCatalogItems.find((x) => x.key === "photos" && /(?:张|分辨率|横屏|竖屏|jpg|png)/i.test(line)) ||
+          matchedCatalogItems.find((x) => x.key === "photos" && /(?:张|分辨率|横屏|竖屏|横版|竖版|jpg|png)/i.test(line)) ||
           matchedCatalogItems[0],
         ]
       : matchedCatalogItems;
@@ -429,9 +456,9 @@ export function extractRulesFromNotice(noticeText = "") {
       });
     }
 
-    // Check explicit manual / unverifiable requirements (NEVER falsely auto-passed!)
+    // Check explicit manual / unverifiable requirements (skipping negated clauses like "无需签字/无需纸质版"!)
     for (const mItem of MANUAL_CHECK_TRIGGERS) {
-      if (mItem.re.test(line) && !addedKeys.has(`manual:${mItem.key}`)) {
+      if (hasAffirmativeMatch(line, mItem.re) && !addedKeys.has(`manual:${mItem.key}`)) {
         addedKeys.add(`manual:${mItem.key}`);
         rules.push({
           id: `r_${ruleSeq++}`,
@@ -594,9 +621,12 @@ export function compareNotices(baseText = "", suppText = "") {
     });
   }
 
-  // 5. Compare deliverables (added rules & tightened constraints)
+  // 5. Compare deliverables (added rules & changed constraints)
   const hasSubmissionModeChange = changes.some((c) => c.id === "diff_submission_mode");
   const baseByKey = new Map(basePlan.rules.map((r) => [r.catalogKey, r]));
+  const oriLabel = (o) => ({ landscape: "横版/横屏", portrait: "竖版/竖屏" }[o] || "不限方向");
+  const fmtSize = (b) => b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(1)}MB` : `${Math.round(b / 1024)}KB`;
+
   for (const sr of suppPlan.rules) {
     const br = baseByKey.get(sr.catalogKey);
     if (!br) {
@@ -617,8 +647,23 @@ export function compareNotices(baseText = "", suppText = "") {
     }
 
     if (sr.autoCheckable && br.autoCheckable) {
-      // Count change
-      if (sr.minCount !== br.minCount && sr.minCount > 1) {
+      // Required / optional change
+      if (sr.required !== br.required) {
+        changes.push({
+          id: `diff_req_${sr.catalogKey}`,
+          field: `${sr.name} · 必选状态`,
+          severity: "medium",
+          summary: `「${sr.name}」提交要求变更：${br.required ? "必交" : "可选"} → ${sr.required ? "必交" : "可选"}`,
+          before: br.required ? "必交" : "可选",
+          after: sr.required ? "必交" : "可选",
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请向负责人核实是否必须提交该项材料。",
+        });
+      }
+      // Count change (BOTH increase and decrease, including 2 -> 1!)
+      if (sr.minCount !== br.minCount) {
         changes.push({
           id: `diff_cnt_${sr.catalogKey}`,
           field: `${sr.name} · 数量`,
@@ -629,7 +674,36 @@ export function compareNotices(baseText = "", suppText = "") {
           baseQuote: br.sourceQuote,
           suppQuote: sr.sourceQuote,
           needsVerification: true,
-          advice: "请按更严格的数量要求准备或向负责人确认。",
+          advice: "请按最新数量要求准备并向负责人核实。",
+        });
+      }
+      if (sr.maxCount != null && br.maxCount != null && sr.maxCount !== br.maxCount) {
+        changes.push({
+          id: `diff_maxcnt_${sr.catalogKey}`,
+          field: `${sr.name} · 最多数量`,
+          severity: "medium",
+          summary: `「${sr.name}」最多数量变化：最多 ${br.maxCount} 份/张 → 最多 ${sr.maxCount} 份/张`,
+          before: `${br.maxCount}`,
+          after: `${sr.maxCount}`,
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请勿超过最新数量上限。",
+        });
+      }
+      // Orientation change (e.g. 横版 -> 竖版)
+      if (sr.orientation && br.orientation !== sr.orientation) {
+        changes.push({
+          id: `diff_ori_${sr.catalogKey}`,
+          field: `${sr.name} · 方向`,
+          severity: "medium",
+          summary: `「${sr.name}」方向要求变动：${oriLabel(br.orientation)} → ${oriLabel(sr.orientation)}`,
+          before: oriLabel(br.orientation),
+          after: oriLabel(sr.orientation),
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请核实最终要求是横版还是竖版，避免交错方向。",
         });
       }
       // Extension change (skip when either side only inferred generic photo exts without naming formats)
@@ -649,35 +723,77 @@ export function compareNotices(baseText = "", suppText = "") {
           advice: "两份文件对格式要求不一致，请向负责人核实最终接收格式。",
         });
       }
-      // Size limit change
+      // Size limit changes (max & min)
       if (sr.maxSizeBytes && br.maxSizeBytes && sr.maxSizeBytes !== br.maxSizeBytes) {
-        const fmt = (b) => b >= 1024 * 1024 ? `${(b / (1024 * 1024)).toFixed(1)}MB` : `${Math.round(b / 1024)}KB`;
         changes.push({
           id: `diff_size_${sr.catalogKey}`,
-          field: `${sr.name} · 大小限制`,
+          field: `${sr.name} · 大小上限`,
           severity: "medium",
-          summary: `「${sr.name}」大小上限变动：${fmt(br.maxSizeBytes)} → ${fmt(sr.maxSizeBytes)}`,
-          before: fmt(br.maxSizeBytes),
-          after: fmt(sr.maxSizeBytes),
+          summary: `「${sr.name}」大小上限变动：${fmtSize(br.maxSizeBytes)} → ${fmtSize(sr.maxSizeBytes)}`,
+          before: fmtSize(br.maxSizeBytes),
+          after: fmtSize(sr.maxSizeBytes),
           baseQuote: br.sourceQuote,
           suppQuote: sr.sourceQuote,
           needsVerification: sr.maxSizeBytes > br.maxSizeBytes,
           advice: "建议按更小的上限压缩副本，两边都稳妥。",
         });
       }
-      // Resolution change
+      if (sr.minSizeBytes && br.minSizeBytes && sr.minSizeBytes !== br.minSizeBytes) {
+        changes.push({
+          id: `diff_minsize_${sr.catalogKey}`,
+          field: `${sr.name} · 大小下限`,
+          severity: "medium",
+          summary: `「${sr.name}」大小下限变动：${fmtSize(br.minSizeBytes)} → ${fmtSize(sr.minSizeBytes)}`,
+          before: fmtSize(br.minSizeBytes),
+          after: fmtSize(sr.minSizeBytes),
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请确保文件达到最新最小体积要求。",
+        });
+      }
+      // Resolution changes (min & max)
       if (sr.minWidth && br.minWidth && (sr.minWidth !== br.minWidth || sr.minHeight !== br.minHeight)) {
         changes.push({
           id: `diff_res_${sr.catalogKey}`,
-          field: `${sr.name} · 分辨率`,
+          field: `${sr.name} · 最小分辨率`,
           severity: "medium",
-          summary: `「${sr.name}」分辨率要求变动：${br.minWidth}×${br.minHeight || "?"} → ${sr.minWidth}×${sr.minHeight || "?"}`,
+          summary: `「${sr.name}」最小分辨率变动：${br.minWidth}×${br.minHeight || "?"} → ${sr.minWidth}×${sr.minHeight || "?"}`,
           before: `${br.minWidth}×${br.minHeight || "?"}`,
           after: `${sr.minWidth}×${sr.minHeight || "?"}`,
           baseQuote: br.sourceQuote,
           suppQuote: sr.sourceQuote,
           needsVerification: true,
           advice: "请使用原图确保达到更高的像素标准。",
+        });
+      }
+      if (sr.maxWidth && br.maxWidth && (sr.maxWidth !== br.maxWidth || sr.maxHeight !== br.maxHeight)) {
+        changes.push({
+          id: `diff_maxres_${sr.catalogKey}`,
+          field: `${sr.name} · 最大尺寸`,
+          severity: "medium",
+          summary: `「${sr.name}」最大尺寸变动：${br.maxWidth}×${br.maxHeight || "?"} → ${sr.maxWidth}×${sr.maxHeight || "?"}`,
+          before: `${br.maxWidth}×${br.maxHeight || "?"}`,
+          after: `${sr.maxWidth}×${sr.maxHeight || "?"}`,
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请按最新尺寸上限缩放副本。",
+        });
+      }
+      // Per-rule naming pattern change
+      if (sr.namingPattern && br.namingPattern && sr.namingPattern !== br.namingPattern) {
+        changes.push({
+          id: `diff_rule_naming_${sr.catalogKey}`,
+          field: `${sr.name} · 命名`,
+          severity: "medium",
+          summary: `「${sr.name}」命名规范变动：「${br.namingPattern}」→「${sr.namingPattern}」`,
+          before: br.namingPattern,
+          after: sr.namingPattern,
+          baseQuote: br.sourceQuote,
+          suppQuote: sr.sourceQuote,
+          needsVerification: true,
+          advice: "请确认最终命名规则后再打包。",
         });
       }
     }
@@ -695,9 +811,56 @@ export function compareNotices(baseText = "", suppText = "") {
 
 /**
  * Generate RFC 5545 .ics calendar file content for extracted deadlines.
+ * - Rejects impossible Gregorian dates (e.g. 2027-02-29, 2026-02-30).
+ * - Rolls DTEND cleanly past midnight (e.g. 23:59 -> next day 00:29).
+ * - Strips ASCII control chars and folds every line to <= 75 UTF-8 octets.
+ * - Computes deterministic task-scoped UIDs.
  */
 function sanitizeIcsInline(raw) {
-  return String(raw ?? "").replace(/[\r\n,;\\]+/g, " ").trim();
+  return String(raw ?? "")
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/[,;\\]+/g, " ")
+    .trim();
+}
+
+function isValidCalendarDate(y, m, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1970 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function foldIcsLine(line) {
+  const enc = new TextEncoder();
+  const maxBytes = 75;
+  if (enc.encode(line).length <= maxBytes) return line;
+  const parts = [];
+  let cur = "";
+  let curLen = 0;
+  for (const ch of line) {
+    const chLen = enc.encode(ch).length;
+    const limit = parts.length === 0 ? maxBytes : maxBytes - 1;
+    if (curLen + chLen > limit && cur.length > 0) {
+      parts.push(cur);
+      cur = ch;
+      curLen = chLen;
+    } else {
+      cur += ch;
+      curLen += chLen;
+    }
+  }
+  if (cur.length > 0) parts.push(cur);
+  return parts.join("\r\n ");
+}
+
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  const bytes = new TextEncoder().encode(str);
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
 }
 
 export function buildIcsCalendar(title, deadlines) {
@@ -706,20 +869,28 @@ export function buildIcsCalendar(title, deadlines) {
   const now = new Date();
   const dtstamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
 
-  const events = (Array.isArray(deadlines) ? deadlines : []).map((dl, idx) => {
-    if (!dl || typeof dl.isoDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dl.isoDate)) return null;
+  const events = (Array.isArray(deadlines) ? deadlines : []).flatMap((dl, idx) => {
+    if (!dl || typeof dl.isoDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dl.isoDate)) return [];
     const rawTime = typeof dl.timeStr === "string" && /^\d{2}:\d{2}$/.test(dl.timeStr) ? dl.timeStr : "17:00";
     const [y, m, d] = dl.isoDate.split("-").map(Number);
     const [hh, mm] = rawTime.split(":").map(Number);
-    if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59) return null;
+    if (!isValidCalendarDate(y, m, d) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return [];
+
     const start = `${y}${pad(m)}${pad(d)}T${pad(hh)}${pad(mm)}00`;
-    const endH = Math.min(23, hh + 1);
-    const end = `${y}${pad(m)}${pad(d)}T${pad(endH)}${pad(mm)}00`;
+    const endDate = new Date(Date.UTC(y, m - 1, d, hh, mm) + 30 * 60000);
+    const end = `${endDate.getUTCFullYear()}${pad(endDate.getUTCMonth() + 1)}${pad(endDate.getUTCDate())}T${pad(endDate.getUTCHours())}${pad(endDate.getUTCMinutes())}00`;
+
     const safeLabel = sanitizeIcsInline(dl.label || "材料提交截止").slice(0, 40);
-    const desc = String(dl.sourceQuote || "").replace(/[\r\n]+/g, " ").replace(/([,;\\])/g, "\\$1");
+    const desc = String(dl.sourceQuote || "")
+      .replace(/[\x00-\x1f\x7f]+/g, " ")
+      .replace(/([,;\\])/g, "\\$1")
+      .trim();
+    const uidHash = fnv1aHex(`${safeTitle}|${start}|${safeLabel}|${idx}`);
+
     return [
       "BEGIN:VEVENT",
-      `UID:checkmate-${y}${pad(m)}${pad(d)}-${idx}@checkmate-assistant`,
+      `UID:checkmate-${y}${pad(m)}${pad(d)}-${uidHash}@checkmate-assistant`,
+      "SEQUENCE:0",
       `DTSTAMP:${dtstamp}`,
       `DTSTART:${start}`,
       `DTEND:${end}`,
@@ -736,18 +907,18 @@ export function buildIcsCalendar(title, deadlines) {
       `DESCRIPTION:距离「${safeTitle}」截止还剩 2 小时！`,
       "END:VALARM",
       "END:VEVENT",
-    ].join("\r\n");
-  }).filter(Boolean);
+    ];
+  });
 
-  return [
+  const allLines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     "PRODID:-//Checkmate Assistant//BangWoKanKan//ZH",
     "CALSCALE:GREGORIAN",
     ...events,
     "END:VCALENDAR",
-    "",
-  ].join("\r\n");
+  ];
+  return allLines.map(foldIcsLine).join("\r\n") + "\r\n";
 }
 
 function bytesToBase64Url(bytes) {
@@ -778,11 +949,15 @@ const FORBIDDEN_IDS = new Set([
   "isPrototypeOf",
   "propertyIsEnumerable",
   "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
 ]);
 
 function safeStr(v, maxLen, fallback = "") {
   if (typeof v !== "string") return fallback;
-  return v.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "").trim().slice(0, maxLen);
+  return v.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "").trim().slice(0, maxLen);
 }
 
 function safeInt(v, min, max, fallback = null) {
@@ -790,16 +965,56 @@ function safeInt(v, min, max, fallback = null) {
   return Math.min(max, Math.max(min, Math.trunc(v)));
 }
 
+function parseStrictBool(v, defaultVal) {
+  if (v === undefined) return defaultVal;
+  if (typeof v === "boolean") return v;
+  if (v === 0) return false;
+  if (v === 1) return true;
+  throw new Error("共享清单布尔字段类型无效");
+}
+
+const SHARE_PII_PATTERNS = [
+  { label: "疑似手机号", re: /(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)/ },
+  { label: "疑似邮箱地址", re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
+  { label: "疑似身份证号", re: /(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/ },
+  { label: "疑似学号/编号", re: /(?:学号|工号|编号)\s*[:：]?\s*[A-Za-z0-9]{4,}|(?<!\d)\d{8,12}(?!\d)/ },
+];
+
+export function detectSharePii(payloadObj) {
+  const findings = [];
+  const check = (fieldLabel, value) => {
+    const s = String(value || "");
+    if (!s) return;
+    for (const p of SHARE_PII_PATTERNS) {
+      if (p.re.test(s)) findings.push(`${fieldLabel}包含${p.label}`);
+    }
+  };
+  check("清单标题", payloadObj.t);
+  if (payloadObj.m) check("全局命名模板", payloadObj.m);
+  for (const r of payloadObj.r || []) {
+    check(`规则「${r.nm}」名称`, r.nm);
+    if (r.np) check(`规则「${r.nm}」命名模板`, r.np);
+    if (r.sq) check(`规则「${r.nm}」原文摘录`, r.sq);
+  }
+  return Array.from(new Set(findings));
+}
+
+export const SHARE_MAX_RULES = 20;
+export const SHARE_MAX_DEADLINES = 3;
+
 /**
- * Privacy-Locked Compact Share Link Codec:
- * Encodes ONLY confirmed public checklist rules, title, deadlines, and optional per-rule source quotes.
- * Structurally strips any user profile (name/studentId/college), uploaded files, or check results!
+ * Privacy-Locked Compact Share Link Codec with truncation & PII inspection metadata.
  */
-export function encodeSharePayload(plan, opts = {}) {
-  const { includeQuotes = true } = (typeof opts === "object" && opts !== null ? opts : {});
+export function encodeSharePayloadWithMeta(plan, opts = {}) {
+  const { includeQuotes = false } = (typeof opts === "object" && opts !== null ? opts : {});
+  const allRules = plan.rules || [];
+  const allDeadlines = plan.deadlines || [];
+  const truncatedRules = Math.max(0, allRules.length - SHARE_MAX_RULES);
+  const truncatedDeadlines = Math.max(0, allDeadlines.length - SHARE_MAX_DEADLINES);
+
   const manualReasonKeys = new Set(MANUAL_CHECK_TRIGGERS.map((m) => `manual_${m.key}`));
-  const compactRules = (plan.rules || []).slice(0, 20).map((r) => {
-    const obj = { nm: r.name };
+  const compactRules = allRules.slice(0, SHARE_MAX_RULES).map((r) => {
+    const obj = { nm: String(r.name || "").slice(0, 40) };
     if (r.catalogKey) obj.ck = r.catalogKey;
     if (!r.required) obj.rq = 0;
     if (!r.autoCheckable) {
@@ -808,7 +1023,7 @@ export function encodeSharePayload(plan, opts = {}) {
         obj.hr = r.humanCheckReason.slice(0, 60);
       }
     } else {
-      if (r.minCount && r.minCount !== 1) obj.mn = r.minCount;
+      if (r.minCount !== undefined && r.minCount !== 1) obj.mn = r.minCount;
       if (r.maxCount != null) obj.mx = r.maxCount;
       if (r.allowedExts?.length) obj.ex = r.allowedExts.slice(0, 6);
       if (r.maxSizeBytes != null) obj.ms = r.maxSizeBytes;
@@ -827,15 +1042,15 @@ export function encodeSharePayload(plan, opts = {}) {
     return obj;
   });
 
-  const sanitized = {
+  const payloadObj = {
     v: 1,
     t: String(plan.title || "材料自查清单").slice(0, 42),
     r: compactRules,
   };
-  if (plan.globalNamingPattern) sanitized.m = String(plan.globalNamingPattern).slice(0, 40);
-  if (plan.needZip) sanitized.z = 1;
-  if (plan.deadlines?.length) {
-    sanitized.d = plan.deadlines.slice(0, 3).map((d) => ({
+  if (plan.globalNamingPattern) payloadObj.m = String(plan.globalNamingPattern).slice(0, 40);
+  if (plan.needZip) payloadObj.z = 1;
+  if (allDeadlines.length) {
+    payloadObj.d = allDeadlines.slice(0, SHARE_MAX_DEADLINES).map((d) => ({
       l: d.label,
       i: d.isoDate,
       tm: d.timeStr,
@@ -843,8 +1058,18 @@ export function encodeSharePayload(plan, opts = {}) {
     }));
   }
 
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(sanitized));
-  return bytesToBase64Url(jsonBytes);
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+  return {
+    encoded: bytesToBase64Url(jsonBytes),
+    payloadObj,
+    truncatedRules,
+    truncatedDeadlines,
+    piiFindings: detectSharePii(payloadObj),
+  };
+}
+
+export function encodeSharePayload(plan, opts = {}) {
+  return encodeSharePayloadWithMeta(plan, opts).encoded;
 }
 
 export function decodeSharePayload(encoded) {
@@ -859,12 +1084,16 @@ export function decodeSharePayload(encoded) {
   const catMap = new Map(DELIVERABLE_CATALOG.map((c) => [c.key, c.keywords]));
   const manualMap = new Map(MANUAL_CHECK_TRIGGERS.map((m) => [`manual_${m.key}`, m.reason]));
   const usedIds = new Set();
+  const truncatedRules = Math.max(0, raw.r.length - 30);
+  const truncatedDeadlines = Array.isArray(raw.d) ? Math.max(0, raw.d.length - 5) : 0;
 
   const deadlines = Array.isArray(raw.d)
     ? raw.d.slice(0, 5).map((d) => {
         if (!d || typeof d !== "object" || Array.isArray(d)) return null;
         const isoDate = safeStr(d.i, 10, "");
         if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+        const [dy, dm, dd] = isoDate.split("-").map(Number);
+        if (!isValidCalendarDate(dy, dm, dd)) return null;
         const timeStrRaw = safeStr(d.tm, 5, "17:00");
         const timeStr = /^\d{2}:\d{2}$/.test(timeStrRaw) ? timeStrRaw : "17:00";
         return {
@@ -881,14 +1110,16 @@ export function decodeSharePayload(encoded) {
     if (!r || typeof r !== "object" || Array.isArray(r)) {
       throw new Error("共享清单规则格式无效");
     }
-    const auto = r.ac === undefined ? true : Boolean(r.ac);
+    const auto = parseStrictBool(r.ac, true);
+    const required = parseStrictBool(r.rq, true);
     const ck = safeStr(r.ck, 40, "");
     const name = safeStr(r.nm, 40, `材料 ${idx + 1}`) || `材料 ${idx + 1}`;
     const rawId = safeStr(r.id, 32, "");
     let id = (rawId && /^[A-Za-z0-9_-]{1,32}$/.test(rawId) && !FORBIDDEN_IDS.has(rawId) && !usedIds.has(rawId))
       ? rawId
       : `sr_${idx + 1}`;
-    while (usedIds.has(id)) id = `sr_${idx + 1}_${usedIds.size}`;
+    let bump = 1;
+    while (usedIds.has(id)) id = `sr_${idx + 1}_${bump++}`;
     usedIds.add(id);
 
     const allowedExts = Array.isArray(r.ex)
@@ -904,20 +1135,42 @@ export function decodeSharePayload(encoded) {
     const rehydratedKw = Array.from(new Set([name, ...extraKw, ...(catMap.get(ck) || [])]));
     const orientation = (r.or === "landscape" || r.or === "portrait") ? r.or : null;
 
+    const minCount = auto ? (r.mn === undefined ? 1 : safeInt(r.mn, 0, 100, 1)) : 0;
+    const maxCount = auto ? safeInt(r.mx, 1, 100, null) : null;
+    const minSizeBytes = auto ? safeInt(r.mns, 1, 2 * 1024 * 1024 * 1024, null) : null;
+    const maxSizeBytes = auto ? safeInt(r.ms, 1, 2 * 1024 * 1024 * 1024, null) : null;
+    const minWidth = auto ? safeInt(r.mw, 1, 20000, null) : null;
+    const minHeight = auto ? safeInt(r.mh, 1, 20000, null) : null;
+    const maxWidth = auto ? safeInt(r.xw, 1, 20000, null) : null;
+    const maxHeight = auto ? safeInt(r.xh, 1, 20000, null) : null;
+
+    if (maxCount !== null && maxCount < minCount) {
+      throw new Error(`规则「${name}」数量范围无效（最多小于最少）`);
+    }
+    if (minSizeBytes !== null && maxSizeBytes !== null && maxSizeBytes < minSizeBytes) {
+      throw new Error(`规则「${name}」大小范围无效（上限小于下限）`);
+    }
+    if (minWidth !== null && maxWidth !== null && maxWidth < minWidth) {
+      throw new Error(`规则「${name}」宽度范围无效`);
+    }
+    if (minHeight !== null && maxHeight !== null && maxHeight < minHeight) {
+      throw new Error(`规则「${name}」高度范围无效`);
+    }
+
     return {
       id,
       catalogKey: ck,
       name,
-      required: r.rq === undefined ? true : r.rq !== 0 && Boolean(r.rq),
-      minCount: auto ? safeInt(r.mn, 0, 100, 1) : 0,
-      maxCount: auto ? safeInt(r.mx, 1, 100, null) : null,
+      required,
+      minCount,
+      maxCount,
       allowedExts: auto ? allowedExts : [],
-      maxSizeBytes: auto ? safeInt(r.ms, 1, 2 * 1024 * 1024 * 1024, null) : null,
-      minSizeBytes: auto ? safeInt(r.mns, 1, 2 * 1024 * 1024 * 1024, null) : null,
-      minWidth: auto ? safeInt(r.mw, 1, 20000, null) : null,
-      minHeight: auto ? safeInt(r.mh, 1, 20000, null) : null,
-      maxWidth: auto ? safeInt(r.xw, 1, 20000, null) : null,
-      maxHeight: auto ? safeInt(r.xh, 1, 20000, null) : null,
+      maxSizeBytes,
+      minSizeBytes,
+      minWidth,
+      minHeight,
+      maxWidth,
+      maxHeight,
       orientation: auto ? orientation : null,
       namingPattern: auto ? safeStr(r.np, 60, "") : "",
       folder: auto ? safeStr(r.fd, 32, "") : "",
@@ -935,5 +1188,11 @@ export function decodeSharePayload(encoded) {
     noticeText: "",
     deadlines,
     rules,
+    warnings: [
+      ...(truncatedRules > 0 ? [`原链接超过上限，仅加载了前 30 条规则（省略 ${truncatedRules} 条）。`] : []),
+      ...(truncatedDeadlines > 0 ? [`原链接超过上限，仅加载了前 5 个截止时间（省略 ${truncatedDeadlines} 个）。`] : []),
+    ],
+    truncatedRules,
+    truncatedDeadlines,
   };
 }

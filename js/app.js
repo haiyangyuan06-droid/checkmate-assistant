@@ -5,7 +5,7 @@
  * notice conflict diffing, .ics calendar export, and privacy-locked shared links.
  */
 
-import { evaluateMaterials, buildPackagedZip } from "./checker.js";
+import { computeManualRuleSignature, evaluateMaterials, buildPackagedZip } from "./checker.js";
 import {
   compressOrResizeImageCopy,
   formatBytes,
@@ -19,7 +19,7 @@ import {
   buildIcsCalendar,
   compareNotices,
   decodeSharePayload,
-  encodeSharePayload,
+  encodeSharePayloadWithMeta,
   extractRulesFromNotice,
 } from "./rule_engine.js";
 
@@ -28,6 +28,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   activeTab: "check",
   sharedMode: false,
+  savedAuthorDraft: null,
   noticeText: "",
   plan: null, // { title, deadlines, globalNamingPattern, needZip, rules, warnings }
   files: [],  // inspected local file metadata objects
@@ -39,6 +40,7 @@ const state = {
   lastEvaluation: null,
   lastDiffResult: null,
   lastShareUrl: "",
+  lastShareMeta: null,
 };
 
 function revokeFileUrls(f) {
@@ -47,12 +49,32 @@ function revokeFileUrls(f) {
   if (f.fixedPreviewUrl) { URL.revokeObjectURL(f.fixedPreviewUrl); f.fixedPreviewUrl = null; }
 }
 
+function invalidateShareState(reason = "") {
+  state.lastShareUrl = "";
+  state.lastShareMeta = null;
+  const out = $("share-output");
+  if (out) out.classList.add("hidden");
+  const prevBtn = $("btn-preview-shared");
+  if (prevBtn) prevBtn.classList.add("hidden");
+  const urlEl = $("share-url-text");
+  if (urlEl) urlEl.textContent = "";
+  const msgEl = $("share-wechat-msg");
+  if (msgEl) msgEl.textContent = "";
+  const truncEl = $("share-truncation-warning");
+  if (truncEl) truncEl.classList.add("hidden");
+  const piiEl = $("share-pii-warning");
+  if (piiEl) piiEl.classList.add("hidden");
+  const plainEl = $("share-plaintext-preview");
+  if (plainEl) plainEl.classList.add("hidden");
+  if (reason) showToast(reason);
+}
+
 function showToast(msg) {
   const el = $("toast");
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2800);
 }
 
 function escapeHtml(str) {
@@ -66,7 +88,10 @@ function escapeHtml(str) {
 
 function updateOnlineIndicator() {
   const online = typeof navigator === "undefined" ? true : navigator.onLine;
-  $("offline-text").textContent = online ? "本机离线可用" : "已断网 · 离线正常工作中";
+  const swReady = Boolean(navigator?.serviceWorker?.controller);
+  $("offline-text").textContent = online
+    ? (swReady ? "已缓存 · 可断网用" : "本地处理 · 不传文件")
+    : "已断网 · 离线正常工作中";
 }
 
 function switchTab(tab) {
@@ -90,7 +115,7 @@ function triggerDownload(blob, filename) {
   setTimeout(() => {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, 500);
+  }, 10000);
 }
 
 /**
@@ -160,6 +185,7 @@ function readNoticeAndBuildPlan(text, sourceAlertMsg = "") {
   state.plan = extractRulesFromNotice(state.noticeText);
   state.manualChecks = Object.create(null);
   state.customTargetNames = Object.create(null);
+  invalidateShareState();
   syncProfileInputs();
   renderAll();
 }
@@ -168,12 +194,18 @@ async function addUserFiles(rawFiles) {
   const list = Array.from(rawFiles || []);
   if (list.length === 0) return;
 
+  let heicCount = 0;
   for (const f of list) {
     const meta = await inspectLocalFile(f);
+    if (meta.isHeic) heicCount++;
     state.files.push(meta);
   }
   renderAll();
-  showToast(`已添加 ${list.length} 个本地文件`);
+  if (heicCount > 0) {
+    showToast(`已添加 ${list.length} 个文件；其中 ${heicCount} 张为苹果 HEIC/HEIF 照片，请先在相册导出为 JPG`);
+  } else {
+    showToast(`已添加 ${list.length} 个本地文件`);
+  }
 }
 
 /**
@@ -521,15 +553,29 @@ function openRuleEditor(rule = null) {
   $("editor-heading").textContent = rule ? `修改规则：${rule.name}` : "添加一条新检查规则";
   $("ed-name").value = rule?.name || "";
   $("ed-exts").value = (rule?.allowedExts || []).join(", ");
-  $("ed-min-count").value = rule?.minCount ?? 1;
+  $("ed-min-count").value = rule ? (rule.minCount ?? 0) : 1;
+  $("ed-max-count").value = rule?.maxCount != null ? rule.maxCount : "";
+  $("ed-min-kb").value = rule?.minSizeBytes ? Math.round(rule.minSizeBytes / 1024) : "";
   $("ed-max-mb").value = rule?.maxSizeBytes ? Math.round(rule.maxSizeBytes / 1024) : "";
   $("ed-min-w").value = rule?.minWidth || "";
   $("ed-min-h").value = rule?.minHeight || "";
+  $("ed-max-w").value = rule?.maxWidth || "";
+  $("ed-max-h").value = rule?.maxHeight || "";
+  $("ed-orientation").value = rule?.orientation || "";
   $("ed-naming").value = rule?.namingPattern || "";
   $("ed-folder").value = rule?.folder || "";
+  $("ed-required").checked = rule ? rule.required !== false : true;
   $("ed-manual").checked = rule ? !rule.autoCheckable : false;
+  $("ed-human-reason").value = rule?.humanCheckReason || "";
   $("rule-editor").classList.remove("hidden");
   $("ed-name").focus();
+}
+
+function parseOptionalInt(val) {
+  const s = String(val ?? "").trim();
+  if (!s) return null;
+  const n = parseInt(s, 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 function saveRuleFromEditor() {
@@ -539,40 +585,91 @@ function saveRuleFromEditor() {
     showToast("请填写材料名称");
     return;
   }
+  const existing = state.editingRuleId
+    ? state.plan.rules.find((r) => r.id === state.editingRuleId) || null
+    : null;
+
   const exts = $("ed-exts").value
     .split(/[,，/\s]+/)
     .map((s) => s.trim().replace(/^\./, "").toLowerCase())
     .filter(Boolean);
-  const minCount = Math.max(0, parseInt($("ed-min-count").value || "1", 10));
-  const maxKb = parseInt($("ed-max-mb").value || "0", 10);
-  const minW = parseInt($("ed-min-w").value || "0", 10);
-  const minH = parseInt($("ed-min-h").value || "0", 10);
+  const minCountRaw = parseOptionalInt($("ed-min-count").value);
+  const minCount = minCountRaw !== null ? minCountRaw : (existing?.minCount ?? 1);
+  const maxCount = parseOptionalInt($("ed-max-count").value);
+  const minKb = parseOptionalInt($("ed-min-kb").value);
+  const maxKb = parseOptionalInt($("ed-max-mb").value);
+  const minW = parseOptionalInt($("ed-min-w").value);
+  const minH = parseOptionalInt($("ed-min-h").value);
+  const maxW = parseOptionalInt($("ed-max-w").value);
+  const maxH = parseOptionalInt($("ed-max-h").value);
+  const orientationVal = $("ed-orientation").value;
+  const orientation = (orientationVal === "portrait" || orientationVal === "landscape") ? orientationVal : null;
   const naming = $("ed-naming").value.trim();
   const folder = $("ed-folder").value.trim();
+  const required = $("ed-required").checked;
   const isManual = $("ed-manual").checked;
+  const customReason = $("ed-human-reason").value.trim();
 
+  if (!isManual && maxCount !== null && maxCount > 0 && maxCount < minCount) {
+    showToast("最多份数不能小于最少份数");
+    return;
+  }
+  if (!isManual && minKb !== null && maxKb !== null && maxKb > 0 && maxKb < minKb) {
+    showToast("大小上限不能小于大小下限");
+    return;
+  }
+  if (!isManual && minW !== null && maxW !== null && maxW > 0 && maxW < minW) {
+    showToast("图片最大宽不能小于最小宽");
+    return;
+  }
+  if (!isManual && minH !== null && maxH !== null && maxH > 0 && maxH < minH) {
+    showToast("图片最大高不能小于最小高");
+    return;
+  }
+
+  // Preserve exact byte value when user didn't change the rounded KB input
+  const resolveBytes = (kbVal, origBytes) => {
+    if (kbVal === null || kbVal <= 0) return null;
+    if (origBytes && Math.round(origBytes / 1024) === kbVal) return origBytes;
+    return kbVal * 1024;
+  };
+
+  const ruleId = existing ? existing.id : `r_custom_${Date.now()}`;
   const updated = {
-    id: state.editingRuleId || `r_custom_${Date.now()}`,
-    catalogKey: state.editingRuleId ? (state.plan.rules.find((r) => r.id === state.editingRuleId)?.catalogKey || "custom") : `custom_${Date.now()}`,
+    ...(existing || {}),
+    id: ruleId,
+    catalogKey: existing ? (existing.catalogKey || "custom") : `custom_${Date.now()}`,
     name,
-    required: true,
+    required,
     minCount: isManual ? 0 : minCount,
-    maxCount: null,
+    maxCount: isManual ? null : (maxCount && maxCount > 0 ? maxCount : null),
     allowedExts: isManual ? [] : exts,
-    maxSizeBytes: !isManual && maxKb > 0 ? maxKb * 1024 : null,
-    minSizeBytes: null,
-    minWidth: !isManual && minW > 0 ? minW : null,
-    minHeight: !isManual && minH > 0 ? minH : null,
-    maxWidth: null,
-    maxHeight: null,
-    orientation: null,
+    inferredExts: existing && exts.join(",") === (existing.allowedExts || []).join(",") ? Boolean(existing.inferredExts) : false,
+    maxSizeBytes: isManual ? null : resolveBytes(maxKb, existing?.maxSizeBytes),
+    minSizeBytes: isManual ? null : resolveBytes(minKb, existing?.minSizeBytes),
+    minWidth: isManual ? null : (minW && minW > 0 ? minW : null),
+    minHeight: isManual ? null : (minH && minH > 0 ? minH : null),
+    maxWidth: isManual ? null : (maxW && maxW > 0 ? maxW : null),
+    maxHeight: isManual ? null : (maxH && maxH > 0 ? maxH : null),
+    orientation: isManual ? null : orientation,
     namingPattern: isManual ? "" : naming,
     folder: isManual ? "" : folder,
-    keywords: [name, ...name.split(/[\s/、]+/).filter((w) => w.length >= 2)],
+    keywords: existing && name === existing.name && Array.isArray(existing.keywords) && existing.keywords.length > 0
+      ? existing.keywords
+      : Array.from(new Set([name, ...name.split(/[\s/、]+/).filter((w) => w.length >= 2)])),
     autoCheckable: !isManual,
-    humanCheckReason: isManual ? "由你标记为需人工目视核实的事项，程序不会自动放行。" : "",
-    sourceQuote: state.editingRuleId ? (state.plan.rules.find((r) => r.id === state.editingRuleId)?.sourceQuote || "") : "",
+    humanCheckReason: isManual
+      ? (customReason || "由你标记为需人工目视核实的事项，程序不会自动放行。")
+      : "",
+    sourceQuote: existing?.sourceQuote || "",
   };
+
+  // Invalidate prior manual confirmation whenever rule semantics change!
+  if (existing && computeManualRuleSignature(existing) !== computeManualRuleSignature(updated)) {
+    delete state.manualChecks[ruleId];
+  } else if (existing && existing.autoCheckable !== updated.autoCheckable) {
+    delete state.manualChecks[ruleId];
+  }
 
   if (state.editingRuleId) {
     state.plan.rules = state.plan.rules.map((r) => (r.id === state.editingRuleId ? updated : r));
@@ -581,9 +678,10 @@ function saveRuleFromEditor() {
   }
   $("rule-editor").classList.add("hidden");
   state.editingRuleId = null;
+  invalidateShareState();
   syncProfileInputs();
   renderAll();
-  showToast("规则已更新");
+  showToast("规则已更新（如改动了人工核实项，需重新确认）");
 }
 
 function runDiffNow() {
@@ -636,26 +734,81 @@ function renderShareTab() {
   }
 }
 
+function formatSharePlaintextPreview(payloadObj) {
+  const lines = [`标题：${payloadObj.t}`];
+  if (payloadObj.m) lines.push(`全局命名：${payloadObj.m}`);
+  if (payloadObj.d?.length) {
+    lines.push(`截止时间：${payloadObj.d.map((d) => `${d.i} ${d.tm}（${d.l}）`).join("；")}`);
+  }
+  lines.push(`规则数：${(payloadObj.r || []).length} 条`);
+  (payloadObj.r || []).forEach((r, idx) => {
+    const mode = r.ac === 0 ? "[人工核实]" : "[自动检查]";
+    const sq = r.sq ? ` ｜ 原文摘录：${r.sq}` : "";
+    lines.push(`  ${idx + 1}. ${mode} ${r.nm}${r.np ? `（命名：${r.np}）` : ""}${sq}`);
+  });
+  return lines.join("\n");
+}
+
 function generateShareLink() {
   if (!state.plan) return;
-  const includeQuotes = $("opt-share-quotes") ? $("opt-share-quotes").checked : true;
-  const encoded = encodeSharePayload(state.plan, { includeQuotes });
+  const includeQuotes = $("opt-share-quotes") ? $("opt-share-quotes").checked : false;
+  const meta = encodeSharePayloadWithMeta(state.plan, { includeQuotes });
   const baseUrl = window.location.href.split("#")[0];
-  const shareUrl = `${baseUrl}#check=${encoded}`;
+  const shareUrl = `${baseUrl}#check=${meta.encoded}`;
   state.lastShareUrl = shareUrl;
+  state.lastShareMeta = meta;
 
-  const dlText = state.plan.deadlines?.[0] ? `\n⏰ 截止时间：${state.plan.deadlines[0].display}` : "";
-  const msg = `【${state.plan.title}】材料自查链接${dlText}\n请大家提交前点开链接自查一下有没有漏文件、错格式或命名不对（免注册，材料只在自己手机本地检查，不上传任何服务器，还能一键改名打包 ZIP）：\n${shareUrl}`;
+  const truncEl = $("share-truncation-warning");
+  if (meta.truncatedRules > 0 || meta.truncatedDeadlines > 0) {
+    const parts = [];
+    if (meta.truncatedRules > 0) parts.push(`规则超出 20 条上限，已省略最后 ${meta.truncatedRules} 条`);
+    if (meta.truncatedDeadlines > 0) parts.push(`截止时间超出 3 个上限，已省略最后 ${meta.truncatedDeadlines} 个`);
+    truncEl.textContent = `⚠ 注意：${parts.join("；")}。如需完整分发请拆分清单。`;
+    truncEl.classList.remove("hidden");
+  } else {
+    truncEl.classList.add("hidden");
+  }
 
+  const piiEl = $("share-pii-warning");
+  if (meta.piiFindings.length > 0) {
+    piiEl.textContent = `⚠ 隐私提醒：检测到即将分享的内容中${meta.piiFindings.join("、")}。如涉及个人学号或内部电话，请先修改规则标题或取消勾选「附带原文摘录」后重新生成！`;
+    piiEl.classList.remove("hidden");
+  } else {
+    piiEl.classList.add("hidden");
+  }
+
+  const dlText = meta.payloadObj.d?.[0] ? `\n⏰ 截止时间：${meta.payloadObj.d[0].dp}` : "";
+  const msg = `【${meta.payloadObj.t}】材料自查链接${dlText}\n请大家提交前点开链接自查一下有没有漏文件、错格式或命名不对（免注册，材料只在自己手机本地检查，不上传任何服务器，还能一键改名打包 ZIP）：\n${shareUrl}`;
+
+  $("share-plaintext-preview").textContent = formatSharePlaintextPreview(meta.payloadObj);
+  $("share-plaintext-preview").classList.remove("hidden");
   $("share-url-text").textContent = shareUrl;
   $("share-wechat-msg").textContent = msg;
   $("share-output").classList.remove("hidden");
   $("btn-preview-shared").classList.remove("hidden");
-  showToast("专属公开自查链接已生成（不含任何个人文件）");
+  showToast(meta.piiFindings.length > 0 ? "链接已生成，请留意上方隐私提醒" : "专属公开自查链接已生成");
 }
 
-function enterSharedMode(payload) {
-  state.files.forEach(revokeFileUrls);
+function enterSharedMode(payload, { isAuthorPreview = false } = {}) {
+  if (isAuthorPreview) {
+    // Save author draft non-destructively (keep Blob URLs alive!) so exiting preview restores everything
+    state.savedAuthorDraft = {
+      noticeText: state.noticeText,
+      plan: state.plan,
+      files: state.files,
+      profile: { ...state.profile },
+      manualChecks: { ...state.manualChecks },
+      manualAssignments: { ...state.manualAssignments },
+      customTargetNames: { ...state.customTargetNames },
+      lastShareUrl: state.lastShareUrl,
+      lastShareMeta: state.lastShareMeta,
+      activeTab: state.activeTab,
+    };
+  } else {
+    state.files.forEach(revokeFileUrls);
+    state.savedAuthorDraft = null;
+  }
+
   state.sharedMode = true;
   state.noticeText = payload.noticeText || "";
   state.plan = {
@@ -664,7 +817,7 @@ function enterSharedMode(payload) {
     globalNamingPattern: payload.globalNamingPattern || "",
     needZip: payload.needZip,
     rules: payload.rules || [],
-    warnings: [],
+    warnings: payload.warnings || [],
   };
   state.files = [];
   state.profile = { name: "", studentId: "", college: "", role: "", school: "" };
@@ -682,7 +835,7 @@ function enterSharedMode(payload) {
   renderAll();
 }
 
-function exitSharedMode() {
+function exitSharedMode({ restoreDraft = true } = {}) {
   state.sharedMode = false;
   if (window.location.hash.startsWith("#check=")) {
     history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -692,6 +845,23 @@ function exitSharedMode() {
   $("mode-tabs").classList.remove("hidden");
   $("card-notice").classList.remove("hidden");
   $("btn-add-rule").classList.remove("hidden");
+
+  if (restoreDraft && state.savedAuthorDraft) {
+    const d = state.savedAuthorDraft;
+    state.savedAuthorDraft = null;
+    state.noticeText = d.noticeText;
+    state.plan = d.plan;
+    state.files = d.files;
+    state.profile = d.profile;
+    state.manualChecks = Object.assign(Object.create(null), d.manualChecks);
+    state.manualAssignments = Object.assign(Object.create(null), d.manualAssignments);
+    state.customTargetNames = Object.assign(Object.create(null), d.customTargetNames);
+    state.lastShareUrl = d.lastShareUrl;
+    state.lastShareMeta = d.lastShareMeta;
+    $("notice-textarea").value = state.noticeText;
+    syncProfileInputs();
+    switchTab(d.activeTab || "share");
+  }
   renderAll();
 }
 
@@ -854,7 +1024,13 @@ function bindEvents() {
       const rule = state.plan?.rules.find((r) => r.id === btn.dataset.rule);
       if (rule) openRuleEditor(rule);
     } else if (action === "del-rule") {
-      state.plan.rules = state.plan.rules.filter((r) => r.id !== btn.dataset.rule);
+      const rid = btn.dataset.rule;
+      state.plan.rules = state.plan.rules.filter((r) => r.id !== rid);
+      delete state.manualChecks[rid];
+      for (const fid of Object.keys(state.manualAssignments)) {
+        if (state.manualAssignments[fid] === rid) delete state.manualAssignments[fid];
+      }
+      invalidateShareState();
       renderAll();
       showToast("已移除该规则");
     } else if (action === "remove-file") {
@@ -891,7 +1067,13 @@ function bindEvents() {
   document.addEventListener("change", (e) => {
     const el = e.target;
     if (el.dataset?.action === "toggle-manual") {
-      state.manualChecks[el.dataset.rule] = el.checked;
+      const rid = el.dataset.rule;
+      const rule = state.plan?.rules.find((r) => r.id === rid);
+      if (el.checked && rule) {
+        state.manualChecks[rid] = { checked: true, sig: computeManualRuleSignature(rule) };
+      } else {
+        delete state.manualChecks[rid];
+      }
       renderAll();
     } else if (el.dataset?.action === "assign-file") {
       if (el.value) state.manualAssignments[el.dataset.file] = el.value;
@@ -938,31 +1120,53 @@ function bindEvents() {
   wireDiffImport("btn-import-diff-supp", "diff-supp-file", "diff-supp-input");
 
   // Share Tab
+  if ($("opt-share-quotes")) {
+    $("opt-share-quotes").addEventListener("change", () => {
+      if (state.lastShareUrl) {
+        invalidateShareState("分享选项已改变，旧链接已失效，请重新生成");
+      }
+    });
+  }
   $("btn-generate-share").addEventListener("click", generateShareLink);
   $("btn-preview-shared").addEventListener("click", () => {
-    if (!state.lastShareUrl) return;
+    if (!state.lastShareUrl) {
+      showToast("请先生成最新的共享链接");
+      return;
+    }
     try {
       const hash = state.lastShareUrl.split("#check=")[1];
       const decoded = decodeSharePayload(hash);
-      if (decoded) enterSharedMode(decoded);
+      if (decoded) enterSharedMode(decoded, { isAuthorPreview: true });
     } catch {
-      exitSharedMode();
+      exitSharedMode({ restoreDraft: false });
       showToast("共享链接无效或已损坏，已返回默认主页");
     }
   });
   $("btn-copy-url").addEventListener("click", async () => {
+    if (!state.lastShareUrl) {
+      showToast("当前没有有效链接，请先点击「生成专属共享检查链接」");
+      return;
+    }
     await copyToClipboard(state.lastShareUrl);
     showToast("已复制专属检查链接");
   });
   $("btn-copy-msg").addEventListener("click", async () => {
+    if (!state.lastShareUrl) {
+      showToast("当前没有有效话术，请先点击「生成专属共享检查链接」");
+      return;
+    }
     await copyToClipboard($("share-wechat-msg").textContent);
     showToast("已复制微信群通知话术");
   });
-  $("btn-exit-shared").addEventListener("click", exitSharedMode);
+  $("btn-exit-shared").addEventListener("click", () => exitSharedMode({ restoreDraft: true }));
 
-  // Clear all local state
+  // Clear ALL local state and hidden UI artifacts thoroughly
   $("btn-clear-all").addEventListener("click", () => {
     state.files.forEach(revokeFileUrls);
+    if (state.savedAuthorDraft?.files) {
+      state.savedAuthorDraft.files.forEach(revokeFileUrls);
+    }
+    state.savedAuthorDraft = null;
     state.noticeText = "";
     state.plan = null;
     state.files = [];
@@ -970,17 +1174,35 @@ function bindEvents() {
     state.manualChecks = Object.create(null);
     state.manualAssignments = Object.create(null);
     state.customTargetNames = Object.create(null);
+    state.editingRuleId = null;
+    state.lastEvaluation = null;
+    state.lastDiffResult = null;
+    invalidateShareState();
     $("notice-textarea").value = "";
     $("smart-feedback").classList.add("hidden");
     $("notice-read-alert").classList.add("hidden");
+    $("notice-highlight-view").innerHTML = "";
     $("notice-highlight-view").classList.add("hidden");
+    $("btn-toggle-highlight").classList.add("hidden");
+    $("rule-editor").classList.add("hidden");
     $("diff-base-input").value = "";
     $("diff-supp-input").value = "";
+    $("diff-list").innerHTML = "";
     $("diff-result-area").classList.add("hidden");
-    $("share-output").classList.add("hidden");
-    exitSharedMode();
+    $("btn-apply-supp-to-check").classList.add("hidden");
+    $("check-list").innerHTML = "";
+    $("rule-list").innerHTML = "";
+    $("rename-preview-list").innerHTML = "";
+    $("uploaded-files-box").innerHTML = "";
+    $("deadline-list").innerHTML = "";
+    $("deadline-strip").classList.add("hidden");
+    if ($("opt-share-quotes")) $("opt-share-quotes").checked = false;
+    syncProfileInputs();
+    exitSharedMode({ restoreDraft: false });
     showToast("已清空全部本机临时数据");
   });
+
+  window.addEventListener("hashchange", initFromHash);
 }
 
 async function copyToClipboard(text) {
@@ -1004,12 +1226,12 @@ function initFromHash() {
     try {
       const decoded = decodeSharePayload(hash.slice("#check=".length));
       if (decoded) {
-        enterSharedMode(decoded);
+        enterSharedMode(decoded, { isAuthorPreview: false });
         return;
       }
     } catch {
       state.plan = null;
-      exitSharedMode();
+      exitSharedMode({ restoreDraft: false });
       showToast("共享链接解析失败，已进入默认主页");
       return;
     }
@@ -1017,5 +1239,17 @@ function initFromHash() {
   renderAll();
 }
 
+function registerOfflineServiceWorker() {
+  if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").then(() => {
+        updateOnlineIndicator();
+      }).catch(() => { /* ignore in restricted origins */ });
+    });
+    navigator.serviceWorker.addEventListener("controllerchange", updateOnlineIndicator);
+  }
+}
+
 bindEvents();
 initFromHash();
+registerOfflineServiceWorker();

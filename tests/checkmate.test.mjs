@@ -13,10 +13,11 @@ import {
   compareNotices,
   decodeSharePayload,
   encodeSharePayload,
+  encodeSharePayloadWithMeta,
   extractRulesFromNotice,
   parseImageConstraints,
 } from "../js/rule_engine.js";
-import { buildPackagedZip, evaluateMaterials } from "../js/checker.js";
+import { buildPackagedZip, computeManualRuleSignature, evaluateMaterials } from "../js/checker.js";
 import { PRESETS } from "../js/presets.js";
 
 function findPythonBin() {
@@ -203,13 +204,17 @@ test("6. Shareable link stays compact, encodes ONLY public rules, supports omitt
     uploadedFiles: ["绝密成绩单_张三.pdf"],
   };
 
-  const encoded = encodeSharePayload(pollutedPlan);
+  const encoded = encodeSharePayload(pollutedPlan, { includeQuotes: true });
   assert.ok(encoded.length < 3000, `Share payload too long for mobile chat: ${encoded.length} chars`);
   const rawDecodedJson = Buffer.from(encoded.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf-8");
 
   assert.equal(rawDecodedJson.includes("绝密姓名张三"), false, "Share link MUST NEVER contain personal name");
   assert.equal(rawDecodedJson.includes("99998888"), false, "Share link MUST NEVER contain student ID");
   assert.equal(rawDecodedJson.includes("绝密成绩单"), false, "Share link MUST NEVER contain uploaded file names");
+
+  // Default behavior MUST omit quotes for privacy
+  const encodedDefault = encodeSharePayload(pollutedPlan);
+  assert.equal(decodeSharePayload(encodedDefault).rules.every((r) => r.sourceQuote === ""), true);
 
   const encodedNoQuotes = encodeSharePayload(pollutedPlan, { includeQuotes: false });
   assert.equal(decodeSharePayload(encodedNoQuotes).rules.every((r) => r.sourceQuote === ""), true);
@@ -379,4 +384,185 @@ test("12. Recognizes 竖版/横版 orientation, suppresses diff noise, and decod
   const pdfOut = await extractPdfTextFromBytes(new TextEncoder().encode(cmapPdf));
   assert.equal(pdfOut.ok, true, `Expected CMap PDF extraction to succeed, got: ${JSON.stringify(pdfOut)}`);
   assert.ok(pdfOut.text.includes("寒假社会实践"));
+});
+
+test("13. [P0-1/P0-2] Preserves rule constraints across manual signature checks and invalidates stale confirmations", () => {
+  const manualRule = {
+    id: "r_sig",
+    catalogKey: "manual_signature",
+    name: "签字与盖章核验",
+    required: true,
+    autoCheckable: false,
+    humanCheckReason: "须确认已签字盖章",
+  };
+  const confirmedMap = { r_sig: { checked: true, sig: computeManualRuleSignature(manualRule) } };
+  const ev1 = evaluateMaterials([manualRule], [], {}, confirmedMap);
+  assert.equal(ev1.results[0].status, "manual_confirmed");
+  assert.equal(ev1.summary.overallReady, true);
+
+  // Changing manual rule text invalidates old confirmation automatically!
+  const editedRule = { ...manualRule, name: "另行检查纸质原件" };
+  const ev2 = evaluateMaterials([editedRule], [], {}, confirmedMap);
+  assert.equal(ev2.results[0].status, "manual_pending");
+  assert.equal(ev2.summary.manualPending, 1);
+  assert.equal(ev2.summary.overallReady, false);
+});
+
+test("14. [P0-3/P1-6/P1-7] Detects share PII, flags truncation, rejects string booleans & inverted ranges, and preserves minCount=0", async () => {
+  const basePlan = extractRulesFromNotice("学号 20230108 材料通知\n1. 申请表 1 份，PDF，联系邮箱 test@example.com。");
+  const metaPii = encodeSharePayloadWithMeta(basePlan, { includeQuotes: true });
+  assert.ok(metaPii.piiFindings.length >= 2, `Expected PII findings, got ${JSON.stringify(metaPii.piiFindings)}`);
+
+  const manyRules = Array.from({ length: 21 }, (_, i) => ({
+    ...basePlan.rules[0],
+    id: `id_${i}`,
+    name: `材料${i}`,
+    minCount: i === 0 ? 0 : 1,
+  }));
+  const manyDeadlines = Array.from({ length: 4 }, (_, i) => ({
+    isoDate: `2027-01-0${i + 1}`,
+    timeStr: "16:00",
+    label: `截止${i + 1}`,
+    display: `2027-01-0${i + 1} 16:00`,
+  }));
+  const metaTrunc = encodeSharePayloadWithMeta({ title: "超限测试", rules: manyRules, deadlines: manyDeadlines });
+  assert.equal(metaTrunc.truncatedRules, 1);
+  assert.equal(metaTrunc.truncatedDeadlines, 1);
+  const reDecoded = decodeSharePayload(metaTrunc.encoded);
+  assert.equal(reDecoded.rules.length, 20);
+  assert.equal(reDecoded.rules[0].minCount, 0, "Explicit minCount=0 must survive round-trip");
+
+  // Strict boolean & inverted range rejection
+  const badBool = Buffer.from(JSON.stringify({ v: 1, r: [{ nm: "签字", ac: "false" }] })).toString("base64url");
+  assert.throws(() => decodeSharePayload(badBool), /布尔/);
+  const inverted = Buffer.from(JSON.stringify({ v: 1, r: [{ nm: "照片", mn: 100, mx: 1 }] })).toString("base64url");
+  assert.throws(() => decodeSharePayload(inverted), /数量范围无效/);
+
+  // Extended FORBIDDEN_IDS (__defineGetter__ etc.)
+  const getterPayload = Buffer.from(JSON.stringify({ v: 1, r: [{ id: "__defineGetter__", nm: "核验", ac: 0 }] })).toString("base64url");
+  assert.equal(decodeSharePayload(getterPayload).rules[0].id, "sr_1");
+
+  // ZIP reader marks truncated=true when entry count > maxEntries
+  const entries257 = Array.from({ length: 257 }, (_, i) => ({ path: `f_${i}.txt`, data: new Uint8Array([i & 0xff]) }));
+  const z257 = buildZipBytes(entries257);
+  const read257 = await readZipEntries(z257, { maxEntries: 256 });
+  assert.equal(read257.size, 256);
+  assert.equal(read257.truncated, true);
+  assert.equal(read257.totalEntries, 257);
+});
+
+test("15. [P1-1] Handles orientation negations, either-way wording, negated manual rules, and rejects square photos on strict orientation", () => {
+  assert.equal(parseImageConstraints("活动照片 1 张，横版或竖版均可").orientation, null);
+  assert.equal(parseImageConstraints("活动照片 1 张，横竖版均可").orientation, null);
+  assert.equal(parseImageConstraints("不要横版，请提交竖版").orientation, "portrait");
+  assert.equal(parseImageConstraints("请勿横屏拍摄，须竖屏").orientation, "portrait");
+  assert.equal(parseImageConstraints("不要竖版，请提交横版").orientation, "landscape");
+
+  const negPlan = extractRulesFromNotice("春季社团活动报名\n1. 活动照片 1 张，横版或竖版均可，JPG 格式。\n2. 仅线上提交，无需签字，无需纸质版。");
+  assert.equal(negPlan.submissionMode, "electronic");
+  assert.equal(negPlan.rules.filter((r) => !r.autoCheckable).length, 0);
+
+  // Mixed clause: negated signature, affirmative paper copy
+  const mixedPlan = extractRulesFromNotice("报名通知\n1. 无需签字，须交纸质版 1 份至办公室。");
+  assert.equal(mixedPlan.rules.some((r) => r.catalogKey === "manual_signature"), false);
+  assert.equal(mixedPlan.rules.some((r) => r.catalogKey === "manual_paper_copy"), true);
+
+  // Square photo must FAIL both portrait and landscape requirements
+  const portraitRule = extractRulesFromNotice("活动照片 1 张，竖版 JPG。").rules;
+  const sqEvP = evaluateMaterials(portraitRule, [{ id: "sq", originalName: "活动照片.jpg", ext: "jpg", isImage: true, size: 65000, width: 800, height: 800 }], {});
+  assert.equal(sqEvP.summary.failed, 1);
+  assert.ok(sqEvP.results[0].issues.some((i) => i.message.includes("正方形")));
+
+  const landscapeRule = extractRulesFromNotice("活动照片 1 张，横版 JPG。").rules;
+  const sqEvL = evaluateMaterials(landscapeRule, [{ id: "sq2", originalName: "活动照片.jpg", ext: "jpg", isImage: true, size: 65000, width: 800, height: 800 }], {});
+  assert.equal(sqEvL.summary.failed, 1);
+});
+
+test("16. [P1-2] compareNotices catches orientation flip, 2->1 count decrease, and naming quote matches supplementary notice", () => {
+  const dOri = compareNotices("活动照片 2 张，横版 JPG。", "活动照片 2 张，竖版 JPG。");
+  assert.ok(dOri.changes.some((c) => c.id === "diff_ori_photos"));
+
+  const dCnt = compareNotices("活动照片 2 张，JPG。", "活动照片改为 1 张，JPG。");
+  assert.ok(dCnt.changes.some((c) => c.id === "diff_cnt_photos" && c.before === "2" && c.after === "1"));
+
+  const dName = compareNotices(
+    "通知\n文件命名格式：学号-姓名-材料名称",
+    "补充通知\n文件命名格式：学院-学号-姓名-材料名称"
+  );
+  const nameChange = dName.changes.find((c) => c.id === "diff_naming");
+  assert.ok(nameChange && nameChange.suppQuote.includes("学院-学号-姓名"));
+});
+
+test("17. [P1-3] HEIC/HEIF photos auto-assign to photo rule with explicit JPG export guidance", () => {
+  const photoRule = extractRulesFromNotice("活动照片 1 张，JPG 格式。").rules;
+  for (const name of ["IMG_0001.HEIC", "活动照片.heic"]) {
+    const ev = evaluateMaterials(photoRule, [{ id: "h", originalName: name, ext: "heic", isImage: false, isHeic: true, size: 200000 }], {});
+    assert.equal(ev.unmatchedFiles.length, 0, `${name} should auto-match photo rule`);
+    assert.equal(ev.results[0].status, "fail");
+    assert.ok(ev.results[0].issues.some((i) => i.message.includes("HEIC") && i.message.includes("JPG")));
+  }
+});
+
+test("18. [P1-4] Sanitizes Windows reserved names (con .txt, CONIN$, COM0, BiDi), deduplicates AFTER sanitization, and avoids XML double-decoding", async () => {
+  assert.equal(sanitizeArchivePath("con .txt"), "_con.txt");
+  assert.equal(sanitizeArchivePath("CONIN$.txt"), "_CONIN$.txt");
+  assert.equal(sanitizeArchivePath("COM0.pdf"), "_COM0.pdf");
+  assert.equal(sanitizeArchivePath("COM¹.txt"), "_COM¹.txt");
+  assert.equal(sanitizeArchivePath("a\u202eb.txt"), "ab.txt");
+
+  const colliding = [
+    { id: "f1", originalName: "CON.txt", file: new Uint8Array([1]) },
+    { id: "f2", originalName: "_CON.txt", file: new Uint8Array([2]) },
+    { id: "f3", originalName: "con .txt", file: new Uint8Array([3]) },
+    { id: "f4", originalName: "成绩单.pdf", file: new Uint8Array([4]) },
+    { id: "f5", originalName: "成绩单.pdf.", file: new Uint8Array([5]) },
+    { id: "f6", originalName: "CONIN$.txt", file: new Uint8Array([6]) },
+  ];
+  const zip = await buildPackagedZip({
+    planTitle: "冲突去重测试",
+    evaluation: {
+      results: [],
+      summary: { passed: 0, failed: 0, warnings: 0, manualPending: 0 },
+      renamePlan: colliding.map((f) => ({ fileId: f.id, targetName: f.originalName, targetFolder: "" })),
+    },
+    filesById: new Map(colliding.map((f) => [f.id, f])),
+    useFolders: false,
+    includeReceipt: true,
+  });
+  const back = await readZipEntries(zip);
+  // 6 unique files + 1 receipt = 7 entries
+  assert.equal(back.size, 7, `Expected 7 unique entries in ZIP, got ${Array.from(back.keys()).join(", ")}`);
+  const receipt = new TextDecoder().decode(back.get("00_自查清单回执.txt"));
+  assert.ok(receipt.includes("压缩包文件清单（共 6 份）"));
+
+  // XML entity &amp;lt; must decode to literal &lt;, NOT <
+  const xml = `<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>字面 &amp;lt;标签&amp;gt; 保留&#x0B;末尾</w:t></w:r></w:p></w:body></w:document>`;
+  const docx = buildZipBytes([{ path: "word/document.xml", data: new TextEncoder().encode(xml) }]);
+  const txt = await extractDocxTextFromBytes(docx);
+  assert.equal(txt, "字面 &lt;标签&gt; 保留末尾");
+});
+
+test("19. [P1-5] RFC 5545 .ics rejects impossible dates, rolls 23:59 past midnight, strips ctrl chars, folds lines <=75 bytes, and scopes UIDs", () => {
+  const icsBad = buildIcsCalendar("无效日期测试", [
+    { isoDate: "2027-02-29", timeStr: "12:00", label: "非闰年", sourceQuote: "" },
+    { isoDate: "2026-02-30", timeStr: "12:00", label: "不存在", sourceQuote: "" },
+  ]);
+  assert.equal(icsBad.includes("BEGIN:VEVENT"), false);
+
+  const icsA = buildIcsCalendar("超长中文标题用于验证RFC5545七十五字节折行规则A", [
+    { isoDate: "2027-01-02", timeStr: "23:59", label: "报名截止", sourceQuote: "原文\x00\x07末尾" },
+  ]);
+  const icsB = buildIcsCalendar("超长中文标题用于验证RFC5545七十五字节折行规则B", [
+    { isoDate: "2027-01-02", timeStr: "23:59", label: "报名截止", sourceQuote: "原文" },
+  ]);
+  const linesA = icsA.split("\r\n");
+  assert.ok(linesA.includes("DTSTART:20270102T235900"));
+  assert.ok(linesA.includes("DTEND:20270103T002900"), "23:59 must roll over to next day 00:29:00");
+  assert.equal(/[\x00\x07]/.test(icsA), false, "Control chars must be stripped");
+  for (const ln of linesA) {
+    assert.ok(Buffer.byteLength(ln, "utf8") <= 75, `Line exceeded 75 UTF-8 octets (${Buffer.byteLength(ln, "utf8")}B): ${ln}`);
+  }
+  const uidA = linesA.find((l) => l.startsWith("UID:"));
+  const uidB = icsB.split("\r\n").find((l) => l.startsWith("UID:"));
+  assert.notEqual(uidA, uidB, "Different tasks must emit distinct UIDs");
 });

@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="description" content="帮我看看 — 免注册、100% 本机离线运行的材料检查与打包助手。放进通知和材料，自动查遗漏、验命名与图片像素、找补充通知变动、一键压图改名下 ZIP。" />
   <title>帮我看看 · 把要求和材料发给我，我帮你看看还差什么</title>
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'none'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'none'; font-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <meta name="referrer" content="no-referrer" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f766e'/%3E%3Cpath d='M18 33l10 10 18-22' fill='none' stroke='%23fff' stroke-width='7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -22,9 +23,9 @@
         </div>
       </div>
       <div class="topbar-right">
-        <span id="offline-pill" class="privacy-pill" title="首次打开加载完成后，所有检查、改名、压图与打包均在你的设备本地完成，开飞行模式断网也能正常使用">
+        <span id="offline-pill" class="privacy-pill" title="首次打开加载完成后，已缓存页面支持断网刷新与本地离线处理">
           <span class="privacy-dot"></span>
-          <span id="offline-text">本机离线可用</span>
+          <span id="offline-text">本地处理 · 不传文件</span>
         </span>
         <button id="btn-clear-all" class="btn btn-sm btn-ghost" type="button">清空数据</button>
       </div>
@@ -34,9 +35,9 @@
     <section id="shared-banner" class="shared-banner hidden" aria-live="polite">
       <div class="shared-banner-title">📋 负责人分享的材料自查清单</div>
       <p class="shared-banner-desc">
-        本链接<strong>仅包含已确认的公开要求</strong>，不含任何人的隐私文件。你等下选择的材料只在自己手机/电脑本地检查与打包，<strong>绝不上传任何服务器</strong>。
+        本链接<strong>仅包含已确认的公开要求</strong>，不含任何人的隐私文件。你等下选择的材料只在自己手机/电脑本地检查与打包，<strong>不会被本工具上传任何服务器</strong>。<strong>提示：共享链接不含发件人身份认证，提交材料前请确认链接来自本班/本部门负责人。</strong>
       </p>
-      <button id="btn-exit-shared" class="btn btn-sm" type="button">我也要自己新建清单</button>
+      <button id="btn-exit-shared" class="btn btn-sm" type="button">返回 / 我也要自己新建清单</button>
     </section>
 
     <!-- Unified Hero (hidden in distraction-free Shared Link mode) -->
@@ -122,7 +123,15 @@
             </div>
             <div>
               <label class="field-label" for="ed-min-count">最少份数/张数</label>
-              <input id="ed-min-count" type="number" min="0" max="50" value="1" />
+              <input id="ed-min-count" type="number" min="0" max="100" value="1" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-max-count">最多份数/张数（留空不限）</label>
+              <input id="ed-max-count" type="number" min="1" max="100" placeholder="留空不限" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-min-kb">大小下限 (KB，留空不限)</label>
+              <input id="ed-min-kb" type="number" min="0" placeholder="留空不限" />
             </div>
             <div>
               <label class="field-label" for="ed-max-mb">大小上限 (KB，留空不限)</label>
@@ -137,6 +146,22 @@
               <input id="ed-min-h" type="number" min="0" placeholder="如 800" />
             </div>
             <div>
+              <label class="field-label" for="ed-max-w">图片最大宽 (px)</label>
+              <input id="ed-max-w" type="number" min="0" placeholder="留空不限" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-max-h">图片最大高 (px)</label>
+              <input id="ed-max-h" type="number" min="0" placeholder="留空不限" />
+            </div>
+            <div>
+              <label class="field-label" for="ed-orientation">图片方向</label>
+              <select id="ed-orientation">
+                <option value="">不限方向</option>
+                <option value="portrait">竖版 / 竖屏</option>
+                <option value="landscape">横版 / 横屏</option>
+              </select>
+            </div>
+            <div>
               <label class="field-label" for="ed-naming">命名模板</label>
               <input id="ed-naming" type="text" placeholder="学号-姓名-材料名称" />
             </div>
@@ -144,8 +169,16 @@
               <label class="field-label" for="ed-folder">打包文件夹（可选）</label>
               <input id="ed-folder" type="text" placeholder="如：01_核心表格" />
             </div>
+            <div>
+              <label class="field-label" for="ed-human-reason">人工核实说明（勾选下方时生效）</label>
+              <input id="ed-human-reason" type="text" placeholder="如：须核对原件签字与公章" />
+            </div>
           </div>
           <label class="check-toggle" style="margin-top:6px;">
+            <input id="ed-required" type="checkbox" checked />
+            <span>必交材料（取消勾选则为可选材料）</span>
+          </label>
+          <label class="check-toggle" style="margin-top:4px;">
             <input id="ed-manual" type="checkbox" />
             <span>属于无法由程序自动验证的事项（如手写签字、盖章、内容核对，标记为「需人工核实」）</span>
           </label>
@@ -319,15 +352,22 @@
             当前将共享：<strong id="share-plan-name"></strong>（共 <span id="share-rule-count">0</span> 条公开规则）
           </div>
           <label class="check-toggle" style="margin-bottom:8px;">
-            <input id="opt-share-quotes" type="checkbox" checked />
-            <span>附带每条规则的通知原文摘录（每条前 55 字；若原通知含内部联系人电话可取消勾选）</span>
+            <input id="opt-share-quotes" type="checkbox" />
+            <span>附带每条规则的通知原文摘录（默认关闭以防泄露内部联系人电话；每条最多 55 字）</span>
           </label>
+          <div id="share-truncation-warning" class="alert warn hidden" style="margin-bottom:8px;"></div>
+          <div id="share-pii-warning" class="alert warn hidden" style="margin-bottom:8px;"></div>
           <div class="btn-row">
             <button id="btn-generate-share" class="btn btn-primary" type="button">🔗 生成专属共享检查链接</button>
             <button id="btn-preview-shared" class="btn btn-sm hidden" type="button">预览同学打开后的界面</button>
           </div>
 
           <div id="share-output" class="hidden">
+            <div class="share-box">
+              <div style="font-weight:700; margin-bottom:4px;">📋 即将分享出去的明文内容预览（请核对无姓名、学号、电话）：</div>
+              <pre id="share-plaintext-preview" class="hidden" style="margin:0; white-space:pre-wrap; font-family:inherit; font-size:12.5px; color:var(--ink-secondary);"></pre>
+            </div>
+
             <div class="share-box">
               <div style="font-weight:700; margin-bottom:4px;">专属自查链接（免注册、无服务器）：</div>
               <div id="share-url-text"></div>

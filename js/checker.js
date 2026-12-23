@@ -10,7 +10,7 @@
  */
 
 import { formatBytes, getExtension, isImageFileName } from "./doc_reader.js";
-import { buildZipBytes } from "./zip.js";
+import { buildZipBytes, sanitizeArchivePath } from "./zip.js";
 
 /**
  * Render a naming template like "学号-姓名-奖学金申请表" with user profile fields.
@@ -46,12 +46,14 @@ function scoreFileToRule(fileMeta, rule) {
   if (!rule.autoCheckable) return -1;
   const nameLow = fileMeta.originalName.toLowerCase();
   const ext = fileMeta.ext || getExtension(fileMeta.originalName);
-  const isImg = fileMeta.isImage ?? isImageFileName(fileMeta.originalName, fileMeta.mime);
+  const isHeic = Boolean(fileMeta.isHeic) || ext === "heic" || ext === "heif";
+  const isImg = Boolean(fileMeta.isImage ?? isImageFileName(fileMeta.originalName, fileMeta.mime));
+  const isImgOrHeic = isImg || isHeic;
 
-  // Strong separation: image rules vs document rules
+  // Strong separation: image/HEIC rules vs document rules
   const ruleIsPhoto = rule.catalogKey === "photos" || (rule.allowedExts.length > 0 && rule.allowedExts.every((e) => ["jpg", "jpeg", "png", "webp"].includes(e)));
-  if (ruleIsPhoto && !isImg) return -1;
-  if (!ruleIsPhoto && isImg && !rule.allowedExts.some((e) => ["jpg", "jpeg", "png", "webp"].includes(e))) {
+  if (ruleIsPhoto && !isImgOrHeic) return -1;
+  if (!ruleIsPhoto && isImgOrHeic && !rule.allowedExts.some((e) => ["jpg", "jpeg", "png", "webp"].includes(e))) {
     // Allow image matching certificate/transcript ONLY if filename clearly matches keyword (e.g. 获奖证书.jpg)
     const explicitHit = (rule.keywords || []).some((kw) => kw && nameLow.includes(kw.toLowerCase()));
     if (!explicitHit) return -1;
@@ -71,10 +73,10 @@ function scoreFileToRule(fileMeta, rule) {
     if (nameLow.includes(tok.toLowerCase())) score += 5;
   }
 
-  // Extension compatibility bonus
+  // Extension compatibility bonus (HEIC auto-matches photo rules so user gets explicit JPG conversion hint)
   if (rule.allowedExts.length > 0 && rule.allowedExts.includes(ext)) {
     score += 2;
-  } else if (ruleIsPhoto && isImg) {
+  } else if (ruleIsPhoto && isImgOrHeic) {
     score += 3;
   }
 
@@ -142,6 +144,14 @@ function checkFileNameCompliance(fileName, expectedBaseName, namingPattern, prof
  * @param {Object} manualAssignments - optional map of { [fileId]: ruleId }
  */
 /**
+ * Compute a stable signature over a manual verification rule's material semantics
+ * so editing its title/reason/required flag automatically invalidates stale confirmation.
+ */
+export function computeManualRuleSignature(rule) {
+  return `${String(rule?.name || "").trim()}||${String(rule?.humanCheckReason || "").trim()}||${rule?.required !== false ? 1 : 0}`;
+}
+
+/**
  * Safe own-property reader that prevents prototype-chain keys (e.g. constructor/__proto__/toString)
  * from evaluating truthy on plain objects.
  */
@@ -199,7 +209,13 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
   for (const rule of rules) {
     // Non-auto-checkable manual rule: NEVER falsely pass!
     if (!rule.autoCheckable) {
-      const checkedByUser = Boolean(ownProp(manualChecks, rule.id));
+      const rawManual = ownProp(manualChecks, rule.id);
+      const checkedByUser = rawManual === true || (
+        Boolean(rawManual) &&
+        typeof rawManual === "object" &&
+        rawManual.checked === true &&
+        rawManual.sig === computeManualRuleSignature(rule)
+      );
       results.push({
         rule,
         status: checkedByUser ? "manual_confirmed" : "manual_pending",
@@ -354,20 +370,38 @@ export function evaluateMaterials(rules, files, profile = {}, manualChecks = {},
               },
             });
           }
-          if (rule.orientation === "landscape" && effWidth < effHeight) {
-            issues.push({
-              type: "orientation",
-              severity: "error",
-              fileId: f.id,
-              message: `「${f.originalName}」为竖屏（${effWidth}×${effHeight}），但通知要求横屏拍摄`,
-            });
-          } else if (rule.orientation === "portrait" && effHeight < effWidth) {
-            issues.push({
-              type: "orientation",
-              severity: "error",
-              fileId: f.id,
-              message: `「${f.originalName}」为横屏（${effWidth}×${effHeight}），但通知要求竖屏拍摄`,
-            });
+          if (rule.orientation === "landscape") {
+            if (effWidth === effHeight) {
+              issues.push({
+                type: "orientation",
+                severity: "error",
+                fileId: f.id,
+                message: `「${f.originalName}」为正方形（${effWidth}×${effHeight}），不满足通知要求的横版/横屏拍摄`,
+              });
+            } else if (effWidth < effHeight) {
+              issues.push({
+                type: "orientation",
+                severity: "error",
+                fileId: f.id,
+                message: `「${f.originalName}」为竖屏（${effWidth}×${effHeight}），但通知要求横屏拍摄`,
+              });
+            }
+          } else if (rule.orientation === "portrait") {
+            if (effWidth === effHeight) {
+              issues.push({
+                type: "orientation",
+                severity: "error",
+                fileId: f.id,
+                message: `「${f.originalName}」为正方形（${effWidth}×${effHeight}），不满足通知要求的竖版/竖屏拍摄`,
+              });
+            } else if (effHeight < effWidth) {
+              issues.push({
+                type: "orientation",
+                severity: "error",
+                fileId: f.id,
+                message: `「${f.originalName}」为横屏（${effWidth}×${effHeight}），但通知要求竖屏拍摄`,
+              });
+            }
           }
         }
       }
@@ -487,23 +521,30 @@ export async function buildPackagedZip({
 }) {
   const entries = [];
   const usedPaths = new Set();
+  const finalPaths = [];
 
   for (const item of evaluation.renamePlan) {
     const meta = filesById.get(item.fileId);
     if (!meta) continue;
     const activeBlob = meta.fixedFile || meta.file;
     const rawName = (ownProp(customTargetNames, item.fileId) || item.targetName || meta.originalName).trim();
-    let fullPath = useFolders && item.targetFolder ? `${item.targetFolder}/${rawName}` : rawName;
+    const rawFull = useFolders && item.targetFolder ? `${item.targetFolder}/${rawName}` : rawName;
+    let fullPath = sanitizeArchivePath(rawFull) || "unnamed";
 
-    // Prevent duplicate archive paths if two files collide
+    // Deduplicate AFTER final path sanitization so e.g. CON.txt & _CON.txt never collide!
     if (usedPaths.has(fullPath.toLowerCase())) {
-      const ext = getExtension(fullPath);
-      const stem = ext ? fullPath.slice(0, -(ext.length + 1)) : fullPath;
+      const slash = fullPath.lastIndexOf("/");
+      const dir = slash >= 0 ? fullPath.slice(0, slash + 1) : "";
+      const base = slash >= 0 ? fullPath.slice(slash + 1) : fullPath;
+      const dot = base.lastIndexOf(".");
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : "";
       let n = 2;
-      while (usedPaths.has(`${stem}_${n}${ext ? "." + ext : ""}`.toLowerCase())) n++;
-      fullPath = `${stem}_${n}${ext ? "." + ext : ""}`;
+      while (usedPaths.has(`${dir}${stem}_${n}${ext}`.toLowerCase())) n++;
+      fullPath = `${dir}${stem}_${n}${ext}`;
     }
     usedPaths.add(fullPath.toLowerCase());
+    finalPaths.push({ orig: meta.originalName, final: fullPath });
 
     const buf = activeBlob instanceof Uint8Array
       ? activeBlob
@@ -516,7 +557,7 @@ export async function buildPackagedZip({
       `【帮我看看】材料整理与自查回执`,
       `项目名称：${planTitle || "材料提交"}`,
       `整理时间：${new Date().toLocaleString("zh-CN")}`,
-      `隐私声明：全部检查、改名、压图与打包均在本地设备离线完成，未上传任何服务器。`,
+      `隐私声明：全部检查、改名、压图与打包均在本地设备完成，未由本工具上传任何服务器。`,
       ``,
       `=== 验收总览 ===`,
       `自动通过：${evaluation.summary.passed} 项 | 未通过：${evaluation.summary.failed} 项 | 命名/提示警告：${evaluation.summary.warnings} 项 | 待人工核实：${evaluation.summary.manualPending} 项`,
@@ -538,6 +579,12 @@ export async function buildPackagedZip({
       }
       if (r.rule.sourceQuote) {
         lines.push(`    - 原文依据：${r.rule.sourceQuote.replace(/\n/g, " / ")}`);
+      }
+    }
+    if (finalPaths.length > 0) {
+      lines.push(``, `=== 压缩包文件清单（共 ${finalPaths.length} 份） ===`);
+      for (const fp of finalPaths) {
+        lines.push(fp.orig === fp.final ? `- ${fp.final}` : `- ${fp.final}  （原文件：${fp.orig}）`);
       }
     }
     entries.push({

@@ -36,14 +36,20 @@ const textDecoder = new TextDecoder("utf-8", { fatal: false });
 /**
  * Sanitize an archive entry path to prevent path traversal or invalid OS characters.
  */
-const WINDOWS_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const WINDOWS_RESERVED_RE = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9]|LPT[0-9])$/i;
+const HIDDEN_BIDI_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
 
 export function sanitizeArchivePath(rawPath) {
   return String(rawPath || "unnamed")
+    .replace(HIDDEN_BIDI_RE, "")
     .replace(/\\/g, "/")
     .split("/")
     .map((seg) => {
-      let clean = seg.trim().replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/[. ]+$/, "");
+      let clean = seg
+        .trim()
+        .replace(/[<>:"|?*\x00-\x1f\x7f]/g, "_")
+        .replace(/\s+\./g, ".")
+        .replace(/[. ]+$/, "");
       if (!clean || clean === "." || clean === "..") return "";
       if (clean.length > 120) {
         const dot = clean.lastIndexOf(".");
@@ -54,7 +60,7 @@ export function sanitizeArchivePath(rawPath) {
           clean = clean.slice(0, 120);
         }
       }
-      const stem = clean.split(".")[0];
+      const stem = clean.split(".")[0].trim().replace(/[. ]+$/, "").normalize("NFKC");
       if (WINDOWS_RESERVED_RE.test(stem)) clean = `_${clean}`;
       return clean;
     })
@@ -65,6 +71,7 @@ export function sanitizeArchivePath(rawPath) {
 /**
  * Build a standard PKZIP archive (STORE method with UTF-8 flag 0x0800).
  * Guaranteed valid on Windows Explorer, macOS Archive Utility, Android, and Python zipfile.
+ * Deduplicates entries AFTER path sanitization so colliding names never overwrite each other.
  *
  * @param {Array<{path: string, data: Uint8Array, lastModified?: Date}>} entries
  * @returns {Uint8Array}
@@ -72,10 +79,24 @@ export function sanitizeArchivePath(rawPath) {
 export function buildZipBytes(entries) {
   const normalized = [];
   const seenDirs = new Set();
+  const seenFiles = new Set();
 
   for (const entry of entries) {
-    const cleanPath = sanitizeArchivePath(entry.path);
+    let cleanPath = sanitizeArchivePath(entry.path);
     if (!cleanPath) continue;
+
+    if (seenFiles.has(cleanPath.toLowerCase())) {
+      const slash = cleanPath.lastIndexOf("/");
+      const dir = slash >= 0 ? cleanPath.slice(0, slash + 1) : "";
+      const base = slash >= 0 ? cleanPath.slice(slash + 1) : cleanPath;
+      const dot = base.lastIndexOf(".");
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : "";
+      let n = 2;
+      while (seenFiles.has(`${dir}${stem}_${n}${ext}`.toLowerCase())) n++;
+      cleanPath = `${dir}${stem}_${n}${ext}`;
+    }
+    seenFiles.add(cleanPath.toLowerCase());
 
     // Emit explicit directory entries for nested folders so all unzip tools display folders cleanly
     const parts = cleanPath.split("/");
@@ -253,6 +274,13 @@ export async function readZipEntries(bytes, opts = {}) {
 
   let ptr = cdOffset;
   const limit = Math.min(entryCount, maxEntries);
+  if (entryCount > maxEntries) {
+    result.truncated = true;
+    result.totalEntries = entryCount;
+    result.maxEntries = maxEntries;
+  } else {
+    result.truncated = false;
+  }
   for (let idx = 0; idx < limit; idx++) {
     if (ptr + 46 > bytes.length || view.getUint32(ptr, true) !== 0x02014b50) break;
     const method = view.getUint16(ptr + 10, true);
