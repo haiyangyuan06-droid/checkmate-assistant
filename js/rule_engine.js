@@ -205,6 +205,22 @@ export function parseCountConstraint(line) {
   return { minCount: 1, maxCount: null };
 }
 
+/** Describe the actual lower and upper bounds without implying an exact count is open-ended. */
+export function formatCountConstraint(minCount, maxCount) {
+  const min = Number(minCount), max = maxCount == null ? null : Number(maxCount);
+  const hasMin = minCount != null && Number.isFinite(min) && min >= 0;
+  const hasMax = max != null && Number.isFinite(max) && max >= 0;
+  if (hasMin && hasMax) {
+    if (min > max) return `冲突（至少 ${min}、最多 ${max} 份/张）`;
+    if (min === max) return `恰好 ${min} 份/张`;
+    if (min === 0) return `最多 ${max} 份/张`;
+    return `${min}–${max} 份/张`;
+  }
+  if (hasMax) return `最多 ${max} 份/张`;
+  if (hasMin && min > 0) return `至少 ${min} 份/张`;
+  return "未限制";
+}
+
 /**
  * Extract explicit naming pattern like "学号-姓名-奖学金申请表" or "岗位-姓名-学校-简历.pdf".
  */
@@ -713,7 +729,7 @@ export function compareNotices(baseText = "", suppText = "") {
           id: `diff_cnt_${sr.catalogKey}`,
           field: `${sr.name} · 数量`,
           severity: "medium",
-          summary: `「${sr.name}」数量要求变化：至少 ${br.minCount} 份/张 → 至少 ${sr.minCount} 份/张`,
+          summary: `「${sr.name}」数量要求变化：${formatCountConstraint(br.minCount, br.maxCount)} → ${formatCountConstraint(sr.minCount, sr.maxCount)}`,
           before: `${br.minCount}`,
           after: `${sr.minCount}`,
           baseQuote: br.sourceQuote,
@@ -722,14 +738,14 @@ export function compareNotices(baseText = "", suppText = "") {
           advice: "请按最新数量要求准备并向负责人核实。",
         });
       }
-      if (sr.maxCount != null && br.maxCount != null && sr.maxCount !== br.maxCount) {
+      if ((sr.maxCount ?? null) !== (br.maxCount ?? null)) {
         changes.push({
           id: `diff_maxcnt_${sr.catalogKey}`,
           field: `${sr.name} · 最多数量`,
           severity: "medium",
-          summary: `「${sr.name}」最多数量变化：最多 ${br.maxCount} 份/张 → 最多 ${sr.maxCount} 份/张`,
-          before: `${br.maxCount}`,
-          after: `${sr.maxCount}`,
+          summary: `「${sr.name}」数量上限变化：${br.maxCount == null ? "未指定上限" : `最多 ${br.maxCount} 份/张`} → ${sr.maxCount == null ? "未指定上限" : `最多 ${sr.maxCount} 份/张`}`,
+          before: br.maxCount == null ? "未指定上限" : `${br.maxCount}`,
+          after: sr.maxCount == null ? "未指定上限" : `${sr.maxCount}`,
           baseQuote: br.sourceQuote,
           suppQuote: sr.sourceQuote,
           needsVerification: true,

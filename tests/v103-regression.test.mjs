@@ -101,3 +101,15 @@ test("fake PDF header and xref marker do not pass; real PDF fixture remains acce
  const good=await inspectLocalFile(new File([fs.readFileSync(new URL("./fixtures/pdfs/chromium_one.pdf",import.meta.url))],"申请表.pdf",{type:"application/pdf"}));
  assert.equal(good.invalidFormat,false);
 });
+
+test("count labels and diffs distinguish exact, lower bound, upper bound, range and conflict",()=>{
+ assert.equal(engine.formatCountConstraint(2,2),"恰好 2 份/张");
+ assert.equal(engine.formatCountConstraint(2,null),"至少 2 份/张");
+ assert.equal(engine.formatCountConstraint(0,2),"最多 2 份/张");
+ assert.equal(engine.formatCountConstraint(1,2),"1–2 份/张");
+ assert.match(engine.formatCountConstraint(3,2),/冲突/);
+ const diff=engine.compareNotices("活动照片2张，JPG格式。","活动照片至少2张，JPG格式。");
+ assert.ok(diff.changes.some(x=>x.id==="diff_maxcnt_photos"&&x.summary.includes("未指定上限")));
+ const diff2=engine.compareNotices("活动照片2张，JPG格式。","活动照片3张，JPG格式。");
+ assert.ok(diff2.changes.some(x=>x.id==="diff_cnt_photos"&&x.summary.includes("恰好 2")&&x.summary.includes("恰好 3")));
+});

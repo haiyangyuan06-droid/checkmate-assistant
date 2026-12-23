@@ -15,16 +15,21 @@ try:
   page.set_default_timeout(10000);errors=[];page.on("pageerror",lambda e:errors.append(str(e)))
   # Ensure distinct project cache survives a Checkmate activation.
   c2=b.new_context();sw=c2.new_page();sw.goto(url+"manifest.webmanifest")
-  sw.evaluate("async()=>{await caches.open('unrelated-project-cache');await caches.open('checkmate-shell-v1.0.2');}")
+  sw.evaluate("async()=>{await caches.open('unrelated-project-cache');await caches.open('checkmate-shell-v1.0.2');await caches.open('checkmate-shell-v1.0.3');}")
   sw.goto(url);sw.wait_for_function("()=>navigator.serviceWorker.controller!==null",timeout=25000)
   keys=sw.evaluate("caches.keys()")
-  assert "unrelated-project-cache" in keys and "checkmate-shell-v1.0.2" not in keys and "checkmate-shell-v1.0.3" in keys,keys
+  assert "unrelated-project-cache" in keys and "checkmate-shell-v1.0.2" not in keys and "checkmate-shell-v1.0.3" not in keys and "checkmate-shell-v1.0.3-r2" in keys,keys
   c2.set_offline(True);sw.reload();sw.locator("#notice-textarea").fill("离线通知\n申请表1份，PDF格式。");sw.locator("#btn-extract-rules").click();assert sw.locator(".rule-item").count()==1
   c2.close();print("PASS unrelated SW cache preserved, old app cache removed, offline extract",flush=True)
   def setup(txt):
    page.locator("#btn-clear-all").click()
    if not page.locator("#notice-textarea").is_visible():page.locator('[data-tab="check"]').click()
    page.locator("#notice-textarea").fill(txt);page.locator("#btn-extract-rules").click()
+  for text,expected in [("活动照片2张，JPG格式。","恰好 2 份/张"),("活动照片至少2张，JPG格式。","至少 2 份/张"),("活动照片8–16张，JPG格式。","8–16 份/张"),("活动照片最多2张，JPG格式。","1–2 份/张")]:
+   setup("测试通知\n"+text)
+   count=page.locator(".rule-item").filter(has_text="活动照片").locator(".spec-tag").filter(has_text="数量：").inner_text()
+   assert expected in count,(text,count)
+  print("PASS exact/range/minimum/maximum count labels match enforced constraints",flush=True)
   setup("2027年测试通知\n活动照片2张，JPG格式。\n须本人签字。")
   page.locator(".rule-item").filter(has_text="签字与盖章核验").locator('[data-action="edit-rule"]').click()
   page.locator("#ed-human-reason").fill("核对纸质原件，请联系 13800138000");page.locator("#btn-save-rule").click()
