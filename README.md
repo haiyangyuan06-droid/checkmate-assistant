@@ -6,7 +6,7 @@
 
 面向普通人（大学生、求职者、上班族、活动负责人）的**纯本地离线材料检查与打包助手**。
 
-新版用户使用说明：[v1.0.3 使用说明与能力边界](docs/Checkmate_Assistant_Guide_v1.0.3.md)。
+新版用户使用说明：[v1.0.3 图文 PDF 使用指南](docs/Checkmate_Assistant_Guide_v1.0.3.pdf)（3 页，含真实浏览器实拍）、[使用说明与能力边界](docs/Checkmate_Assistant_Guide_v1.0.3.md)。
 
 ---
 
