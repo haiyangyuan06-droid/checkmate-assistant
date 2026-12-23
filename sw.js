@@ -1,4 +1,4 @@
-const CACHE_NAME = "checkmate-shell-v1.0.3";
+const CACHE_NAME = "checkmate-shell-v1.0.3-r2";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

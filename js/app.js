@@ -21,6 +21,7 @@ import {
   decodeSharePayload,
   encodeSharePayloadWithMeta,
   formatSharePlaintextPreview,
+  formatCountConstraint,
   isExportableDeadline,
   extractRulesFromNotice,
 } from "./rule_engine.js";
@@ -297,14 +298,7 @@ function renderRuleSpecTags(rule) {
     return tags.join("");
   }
   tags.push(`<span class="spec-tag">${rule.required ? "必需" : "可选"}</span>`);
-  const minCnt = Number(rule.minCount);
-  const maxCnt = rule.maxCount != null ? Number(rule.maxCount) : null;
-  if (Number.isFinite(minCnt) && minCnt > 0) {
-    const cnt = maxCnt != null && Number.isFinite(maxCnt) && maxCnt !== minCnt
-      ? `${escapeHtml(minCnt)}–${escapeHtml(maxCnt)} 份/张`
-      : (maxCnt === 1 ? "1 份" : `至少 ${escapeHtml(minCnt)} 份/张`);
-    tags.push(`<span class="spec-tag">数量：${cnt}</span>`);
-  }
+  tags.push(`<span class="spec-tag">数量：${escapeHtml(formatCountConstraint(rule.minCount, rule.maxCount))}</span>`);
   if (Array.isArray(rule.allowedExts) && rule.allowedExts.length > 0) {
     tags.push(`<span class="spec-tag">格式：${rule.allowedExts.map((e) => escapeHtml(String(e).toUpperCase())).join("/")}</span>`);
   }
